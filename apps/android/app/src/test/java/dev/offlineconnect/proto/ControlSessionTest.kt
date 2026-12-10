@@ -68,6 +68,8 @@ class ControlSessionTest {
         val probe = FrameCodec.decode(FrameCodec.encode(a.protect(Control.Probe(messageId, sent)))) as Frame.AuthenticatedControl
         val receipt = FrameCodec.decode(FrameCodec.encode(b.protect(Control.ProbeReceipt(messageId, received)))) as Frame.AuthenticatedControl
 
+        assertEquals(messageId, probe.messageId)
+        assertEquals(messageId, receipt.messageId)
         assertEquals(sent, (probe.control as Control.Probe).timestampMs)
         assertEquals(received, (receipt.control as Control.ProbeReceipt).timestampMs)
         assertFalse(b.verify(Frame.AuthenticatedControl(Control.Probe(messageId, sent + 1), probe.counter, probe.tag)))

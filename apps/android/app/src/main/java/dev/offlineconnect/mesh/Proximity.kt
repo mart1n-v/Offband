@@ -78,6 +78,7 @@ class Proximity(private val context: Context, private val selfId: String, privat
     private val h = Handler(thread.looper)
     private val samples = HashMap<String, ArrayDeque<Pair<Long, Int>>>()
     private val perPhy = HashMap<Pair<String, Boolean>, ArrayDeque<Pair<Long, Int>>>() // (id, coded)
+    private val lastLoggedBeacon = HashMap<Pair<String, Boolean>, Long>()
     private var codedSet = false
     private var codedAdvertisingSet: AdvertisingSet? = null
     private val lastCodedSighting = HashMap<String, Long>()
@@ -132,6 +133,7 @@ class Proximity(private val context: Context, private val selfId: String, privat
 
     fun onRadioChanged(enabled: Boolean) = h.post {
         if (!running) return@post
+        events.trace(EventCategory.DISCOVERY) { "Discovery resetting · Bluetooth enabled=$enabled" }
         stopAll()
         lastCodedSighting.clear()
         if (enabled) startAll()
@@ -143,8 +145,12 @@ class Proximity(private val context: Context, private val selfId: String, privat
     fun rearmCoded() {
         h.postDelayed({
             try {
-                codedAdvertisingSet?.enableAdvertising(true, 0, 0)
+                codedAdvertisingSet?.let {
+                    events.trace(EventCategory.DISCOVERY) { "Rearming connectable Coded beacon after connection" }
+                    it.enableAdvertising(true, 0, 0)
+                }
             } catch (e: Exception) {
+                events.trace(EventCategory.DISCOVERY) { "Coded beacon rearm threw ${e.javaClass.simpleName}" }
             }
         }, 300)
     }
@@ -152,6 +158,7 @@ class Proximity(private val context: Context, private val selfId: String, privat
     private val refresh = object : Runnable {
         override fun run() {
             // Android downgrades scans that run for 30+ minutes; restart well before that.
+            events.trace(EventCategory.DISCOVERY) { "Refreshing Bluetooth advertising and scan" }
             stopAll()
             startAll()
             h.postDelayed(this, REFRESH_MS)
@@ -183,12 +190,14 @@ class Proximity(private val context: Context, private val selfId: String, privat
 
     private fun stopAll() {
         val a = adapter ?: return
+        events.trace(EventCategory.DISCOVERY) { "Stopping discovery · scan=$scanning legacy=$advertising coded=$codedSet" }
         try {
             if (advertising) a.bluetoothLeAdvertiser?.stopAdvertising(advertiseCallback)
             if (codedSet) a.bluetoothLeAdvertiser?.stopAdvertisingSet(codedCallback)
             if (scanning) a.bluetoothLeScanner?.stopScan(scanCallback)
         } catch (e: Exception) {
             // Adapter turned off or permission revoked: nothing left to stop.
+            events.trace(EventCategory.DISCOVERY) { "Discovery stop threw ${e.javaClass.simpleName}" }
         }
         advertising = false
         codedSet = false
@@ -198,7 +207,11 @@ class Proximity(private val context: Context, private val selfId: String, privat
     }
 
     private fun startAdvertising() {
-        val advertiser = readyAdapter?.bluetoothLeAdvertiser ?: return
+        val advertiser = readyAdapter?.bluetoothLeAdvertiser
+        if (advertiser == null) {
+            events.trace(EventCategory.DISCOVERY) { "Advertiser unavailable · adapter or Bluetooth advertising is off" }
+            return
+        }
         val settings = AdvertiseSettings.Builder()
             .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
             .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_HIGH)
@@ -213,6 +226,7 @@ class Proximity(private val context: Context, private val selfId: String, privat
             try {
                 advertiser.startAdvertising(settings, data, advertiseCallback)
                 advertising = true
+                events.trace(EventCategory.DISCOVERY) { "Requested nonconnectable 1M beacon · mode=low latency power=high" }
             } catch (e: Exception) {
                 events.log(EventCategory.ERROR, "signal beacon could not advertise: ${e.message}")
             }
@@ -237,6 +251,7 @@ class Proximity(private val context: Context, private val selfId: String, privat
         try {
             advertiser.startAdvertisingSet(params, data, null, null, null, codedCallback)
             codedSet = true
+            events.trace(EventCategory.DISCOVERY) { "Requested connectable extended beacon · primary=Coded secondary=Coded power=high" }
         } catch (e: Exception) {
             events.log(EventCategory.ERROR, "long-range (Coded PHY) beacon could not start: ${e.message}")
         }
@@ -259,7 +274,9 @@ class Proximity(private val context: Context, private val selfId: String, privat
 
         override fun onAdvertisingEnabled(set: AdvertisingSet?, enable: Boolean, status: Int) {
             h.post {
-                if (set !== codedAdvertisingSet || status == ADVERTISE_SUCCESS) return@post
+                if (set !== codedAdvertisingSet) return@post
+                events.trace(EventCategory.DISCOVERY) { "Coded beacon enabled callback · enabled=$enable status=$status" }
+                if (status == ADVERTISE_SUCCESS) return@post
                 events.log(EventCategory.ERROR, "long-range (Coded PHY) beacon could not rearm (status $status)")
                 try {
                     adapter?.bluetoothLeAdvertiser?.stopAdvertisingSet(this)
@@ -270,10 +287,18 @@ class Proximity(private val context: Context, private val selfId: String, privat
                 _codedActive.value = false
             }
         }
+
+        override fun onAdvertisingSetStopped(set: AdvertisingSet?) {
+            h.post { events.trace(EventCategory.DISCOVERY) { "Coded beacon stopped callback" } }
+        }
     }
 
     private fun startScan() {
-        val scanner = readyAdapter?.bluetoothLeScanner ?: return
+        val scanner = readyAdapter?.bluetoothLeScanner
+        if (scanner == null) {
+            events.trace(EventCategory.DISCOVERY) { "Scanner unavailable · adapter or Bluetooth scanning is off" }
+            return
+        }
         val filter = ScanFilter.Builder().setServiceData(SERVICE, ByteArray(0)).build()
         val settings = ScanSettings.Builder()
             .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY) // the beacon is the only discovery now
@@ -285,12 +310,23 @@ class Proximity(private val context: Context, private val selfId: String, privat
         try {
             scanner.startScan(listOf(filter), settings, scanCallback)
             scanning = true
+            events.trace(EventCategory.DISCOVERY) {
+                "Filtered scan requested · mode=low latency phy=${if (codedSupported) "all supported PHYs" else "legacy 1M"}"
+            }
         } catch (e: Exception) {
             events.log(EventCategory.ERROR, "signal scan could not start: ${e.message}")
         }
     }
 
     private val advertiseCallback = object : AdvertiseCallback() {
+        override fun onStartSuccess(settingsInEffect: AdvertiseSettings) {
+            h.post {
+                events.trace(EventCategory.DISCOVERY) {
+                    "1M beacon started · mode=${settingsInEffect.mode} txPowerLevel=${settingsInEffect.txPowerLevel}"
+                }
+            }
+        }
+
         override fun onStartFailure(errorCode: Int) {
             h.post {
                 advertising = errorCode == ADVERTISE_FAILED_ALREADY_STARTED
@@ -304,13 +340,17 @@ class Proximity(private val context: Context, private val selfId: String, privat
     private val scanCallback = object : ScanCallback() {
         override fun onScanResult(callbackType: Int, result: ScanResult) {
             val data = result.scanRecord?.getServiceData(SERVICE) ?: return
-            if (data.size != 8) return
+            if (data.size != 8) {
+                events.trace(EventCategory.DISCOVERY) { "Ignored beacon with invalid service-data length · bytes=${data.size}" }
+                return
+            }
             val id = data.joinToString("") { "%02x".format(it) }
             val rssi = result.rssi
             val coded = result.primaryPhy == BluetoothDevice.PHY_LE_CODED
             val device = result.device
             h.post {
                 record(id, rssi, coded)
+                if (id != selfId && events.detailedLogging) traceBeacon(id, coded, result)
                 if (coded && id != selfId && result.isConnectable) {
                     val now = SystemClock.elapsedRealtime()
                     if (now - (lastCodedSighting[id] ?: 0L) >= SIGHTING_EVERY_MS) {
@@ -326,6 +366,23 @@ class Proximity(private val context: Context, private val selfId: String, privat
                 scanning = false
                 events.log(EventCategory.ERROR, "signal scan failed (code $errorCode)")
             }
+        }
+    }
+
+    private fun traceBeacon(id: String, coded: Boolean, result: ScanResult) {
+        val key = id to coded
+        val now = SystemClock.elapsedRealtime()
+        val previous = lastLoggedBeacon[key]
+        if (previous != null && now - previous < BEACON_LOG_INTERVAL_MS) return
+        lastLoggedBeacon[key] = now
+        events.trace(EventCategory.DISCOVERY, id) {
+            val samples = perPhy[key].orEmpty().map { it.second }.sorted()
+            val median = samples.getOrNull(samples.size / 2)
+            val txPower = result.txPower.takeUnless { it == ScanResult.TX_POWER_NOT_PRESENT }
+            "${if (previous == null) "First beacon" else "Beacon sample"} · phy=${if (coded) "Coded" else "1M"} " +
+                "primaryPhy=${result.primaryPhy} secondaryPhy=${result.secondaryPhy} " +
+                "rssiDbm=${result.rssi} medianDbm=$median samples=${samples.size} " +
+                "reportedTxPowerDbm=${txPower ?: "unknown"} connectable=${result.isConnectable}"
         }
     }
 
@@ -346,6 +403,13 @@ class Proximity(private val context: Context, private val selfId: String, privat
 
     private fun publish() {
         val now = SystemClock.elapsedRealtime()
+        lastLoggedBeacon.entries.removeAll { (key, _) ->
+            val expired = perPhy[key]?.lastOrNull()?.let { now - it.first >= BEACON_FRESH_MS } ?: true
+            if (expired) events.trace(EventCategory.DISCOVERY, key.first) {
+                "Beacon went quiet · phy=${if (key.second) "Coded" else "1M"} silentForMsAtLeast=$BEACON_FRESH_MS"
+            }
+            expired
+        }
         samples.entries.removeAll { now - (it.value.lastOrNull()?.first ?: 0) > FORGET_MS }
         perPhy.entries.removeAll { now - (it.value.lastOrNull()?.first ?: 0) > FORGET_MS }
         fun reading(id: String, coded: Boolean): Reading? = perPhy[id to coded]
@@ -363,6 +427,7 @@ class Proximity(private val context: Context, private val selfId: String, privat
         val SERVICE: ParcelUuid = ParcelUuid(UUID.fromString("7f3c1e2a-5b4d-4c6e-9a8b-0f1e2d3c4b5b"))
         private const val WINDOW = 7
         private const val WINDOW_MS = 8_000L
+        private const val BEACON_LOG_INTERVAL_MS = 1_000L
         const val BEACON_FRESH_MS = 10_000L
         private const val FORGET_MS = 120_000L
         private const val REFRESH_MS = 10 * 60 * 1000L

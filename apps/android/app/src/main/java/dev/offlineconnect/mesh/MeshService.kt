@@ -15,6 +15,8 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.location.LocationManager
+import android.os.BatteryManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
@@ -22,6 +24,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import dev.offlineconnect.Graph
+import dev.offlineconnect.BuildConfig
 import dev.offlineconnect.R
 import dev.offlineconnect.data.Changes
 import dev.offlineconnect.data.EventCategory
@@ -31,6 +34,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
@@ -38,6 +42,8 @@ import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 
 /**
  * Foreground service that owns discovery, connections and forwarding. It is started from the
@@ -65,6 +71,7 @@ class MeshService : Service() {
     private val radioReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             val e = engine ?: return
+            logDeviceState(intent.action?.substringAfterLast('.') ?: "system state change")
             if (intent.action != BluetoothAdapter.ACTION_STATE_CHANGED) return
             // Read the adapter so a broadcast alone cannot cause a radio restart.
             val enabled = bluetoothEnabled()
@@ -81,6 +88,7 @@ class MeshService : Service() {
     override fun onCreate() {
         super.onCreate()
         Graph.init(this)
+        Graph.events.trace(EventCategory.DEVICE) { "Mesh service created · app=${BuildConfig.VERSION_NAME} sdk=${Build.VERSION.SDK_INT}" }
         createChannel()
     }
 
@@ -136,6 +144,7 @@ class MeshService : Service() {
                 EventCategory.SERVICE,
                 "transport: BLE Coded PHY (S8 requested)",
             )
+            logDeviceState("Networking started")
         }
         return START_STICKY
     }
@@ -146,6 +155,7 @@ class MeshService : Service() {
     }
 
     override fun onDestroy() {
+        logDeviceState("Mesh service destroyed")
         shutdown()
         super.onDestroy()
     }
@@ -185,6 +195,7 @@ class MeshService : Service() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
             return try {
                 startForeground(NOTIFICATION_ID, notification)
+                Graph.events.trace(EventCategory.DEVICE) { "Foreground service entered · legacy service type" }
                 true
             } catch (e: Exception) {
                 Graph.events.log(EventCategory.ERROR, "could not enter foreground: ${e.message}")
@@ -198,6 +209,7 @@ class MeshService : Service() {
         if (hasLocation) {
             try {
                 ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, withLocation)
+                Graph.events.trace(EventCategory.DEVICE) { "Foreground service entered · connected device and location" }
                 return true
             } catch (e: Exception) {
                 Graph.events.log(
@@ -209,6 +221,7 @@ class MeshService : Service() {
         }
         return try {
             ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, connected)
+            Graph.events.trace(EventCategory.DEVICE) { "Foreground service entered · connected device" }
             true
         } catch (e: Exception) {
             Graph.events.log(EventCategory.ERROR, "could not enter foreground: ${e.message}")
@@ -224,21 +237,54 @@ class MeshService : Service() {
             setReferenceCounted(false)
             acquire()
         }
+        Graph.events.trace(EventCategory.DEVICE) { "CPU wake lock acquired · held=${wakeLock?.isHeld}" }
     }
 
     private fun registerRadioReceiver() {
         val filter = IntentFilter().apply {
             addAction(BluetoothAdapter.ACTION_STATE_CHANGED)
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_POWER_CONNECTED)
+            addAction(Intent.ACTION_POWER_DISCONNECTED)
+            addAction(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED)
+            addAction(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED)
+            addAction(LocationManager.MODE_CHANGED_ACTION)
         }
         // Android's Bluetooth process runs under a separate UID.
         ContextCompat.registerReceiver(this, radioReceiver, filter, ContextCompat.RECEIVER_EXPORTED)
         radioReceiverRegistered = true
     }
 
+    @SuppressLint("MissingPermission") // capability reads can still fail if permissions are revoked
+    private fun logDeviceState(reason: String) = Graph.events.trace(EventCategory.DEVICE) {
+        val power = getSystemService(PowerManager::class.java)
+        val battery = getSystemService(BatteryManager::class.java)
+        val level = battery.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY).takeIf { it in 0..100 }
+        val location = getSystemService(LocationManager::class.java)
+        val locationEnabled = if (Build.VERSION.SDK_INT >= 28) location.isLocationEnabled else {
+            location.isProviderEnabled(LocationManager.GPS_PROVIDER) || location.isProviderEnabled(LocationManager.NETWORK_PROVIDER)
+        }
+        val capabilities = runCatching {
+            val adapter = getSystemService(BluetoothManager::class.java)?.adapter
+            "coded=${adapter?.isLeCodedPhySupported} extendedAdvertising=${adapter?.isLeExtendedAdvertisingSupported}"
+        }.getOrDefault("Bluetooth capabilities unavailable")
+        val thermalStatus = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) power.currentThermalStatus.toString() else "unavailable"
+        "$reason · bluetooth=${bluetoothEnabled()} $capabilities location=$locationEnabled interactive=${power.isInteractive} " +
+            "powerSaver=${power.isPowerSaveMode} idle=${power.isDeviceIdleMode} " +
+            "charging=${battery.isCharging} batteryPct=${level ?: "unknown"} thermalStatus=$thermalStatus wakeLock=${wakeLock?.isHeld == true}"
+    }
+
     @OptIn(FlowPreview::class)
     private fun observeForNotification(e: MeshEngine) {
         val s = CoroutineScope(SupervisorJob() + Dispatchers.Main)
         scope = s
+        s.launch {
+            while (isActive) {
+                delay(30_000)
+                logDeviceState("Device status")
+            }
+        }
         val self = Graph.identity.current?.deviceId ?: return
         combine(e.status, Changes.version) { status, _ -> status }
             .debounce(500)

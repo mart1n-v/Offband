@@ -75,6 +75,16 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         setContent { OfflineTheme { OfflineConnect() } }
     }
+
+    override fun onStart() {
+        super.onStart()
+        Graph.events.trace(EventCategory.DEVICE) { "App activity visible" }
+    }
+
+    override fun onStop() {
+        Graph.events.trace(EventCategory.DEVICE) { "App activity left foreground" }
+        super.onStop()
+    }
 }
 
 private enum class Screen(val title: String, val glyph: Glyph) {
@@ -116,6 +126,9 @@ private fun OfflineConnect() {
 
     val permissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
         missing = Permissions.missing(context)
+        Graph.events.trace(EventCategory.DEVICE) {
+            "Permission result · requestedAction=$permissionAction remaining=${missing.joinToString { Permissions.shortName(it) }.ifEmpty { "none" }}"
+        }
         applyPermissionAction(permissionAction)
         permissionAction = PermissionAction.GrantOnly
     }
@@ -125,6 +138,9 @@ private fun OfflineConnect() {
         if (needed.isEmpty()) {
             applyPermissionAction(action)
         } else {
+            Graph.events.trace(EventCategory.DEVICE) {
+                "Requesting permissions · action=$action permissions=${needed.joinToString { Permissions.shortName(it) }}"
+            }
             permissionAction = action
             permissionLauncher.launch(needed.toTypedArray())
         }

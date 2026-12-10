@@ -59,7 +59,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.util.Date
+import java.time.Instant
 import java.util.Locale
 
 @Composable
@@ -309,7 +309,8 @@ private fun Diagnostics(me: Identity, people: List<Person>, status: MeshStatus, 
 
 private fun diagnosticsHeader(me: Identity, status: MeshStatus, missing: List<String>) = buildString {
     appendLine("Offline Connect Test · ${me.name} ${me.deviceId} · ${deviceDescription()}")
-    appendLine("App ${BuildConfig.VERSION_NAME} · exported ${Date()}")
+    appendLine("App ${BuildConfig.VERSION_NAME} · exported ${Instant.now()} · event timestamps UTC")
+    appendLine("Detailed capture ${if (Graph.events.detailedLogging) "enabled" else "paused"} at export")
     appendLine("Radio: BLE Coded PHY ${if (status.codedAvailable) "available" else "unavailable"}")
     appendLine("Links: " + status.links.joinToString { "${it.peerId ?: it.hintId} ${it.state} [${it.medium}]" }.ifEmpty { "-" })
     append("Permissions: ${missing.joinToString { Permissions.shortName(it) }.ifEmpty { "all granted" }}")

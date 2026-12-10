@@ -46,6 +46,7 @@ private val unb64 = Base64.getDecoder()
 
 sealed interface Frame {
     val type: String
+    val messageId: String? get() = null
 
     /** Binds an ephemeral session key to this link and the device's long-term identity. */
     class Hello(
@@ -63,7 +64,7 @@ sealed interface Frame {
      * BROADCAST, and the display name for ANNOUNCE. Every relay verifies the signature.
      */
     data class Data(
-        val messageId: String,
+        override val messageId: String,
         val kind: Kind,
         val senderId: String,
         val senderKey: String,
@@ -98,6 +99,7 @@ sealed interface Frame {
 
     class AuthenticatedControl(val control: Control, val counter: Long, val tag: ByteArray) : Frame {
         override val type get() = control.type
+        override val messageId get() = control.messageId
     }
 }
 

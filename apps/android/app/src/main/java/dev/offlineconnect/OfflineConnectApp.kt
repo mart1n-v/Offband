@@ -38,10 +38,10 @@ object Graph {
         val app = context.applicationContext
         db = Db(app)
         messages = MessageStore(db)
-        events = EventLog(db)
+        settings = Settings(app.getSharedPreferences("settings", Context.MODE_PRIVATE))
+        events = EventLog(db) { settings.detailedLogging.value }
         people = People(db)
         identity = IdentityStore(app)
-        settings = Settings(app.getSharedPreferences("settings", Context.MODE_PRIVATE))
     }
 }
 
@@ -56,6 +56,13 @@ class Settings(private val prefs: SharedPreferences) {
     private val suppressState = MutableStateFlow(prefs.getBoolean(KEY_SUPPRESS_ACK, false))
     private val probeState = MutableStateFlow(prefs.getBoolean(KEY_SEND_PROBES, false))
     val sendProbes: StateFlow<Boolean> = probeState
+    private val detailedState = MutableStateFlow(prefs.getBoolean(KEY_DETAILED_LOGGING, true))
+    val detailedLogging: StateFlow<Boolean> = detailedState
+
+    fun setDetailedLogging(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_DETAILED_LOGGING, enabled).apply()
+        detailedState.value = enabled
+    }
 
     fun setSendProbes(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_SEND_PROBES, enabled).apply()
@@ -82,5 +89,6 @@ class Settings(private val prefs: SharedPreferences) {
         const val KEY_ENABLED = "networking_enabled"
         const val KEY_SUPPRESS_ACK = "debug_suppress_next_ack"
         const val KEY_SEND_PROBES = "send_transmission_probes"
+        const val KEY_DETAILED_LOGGING = "detailed_diagnostics"
     }
 }

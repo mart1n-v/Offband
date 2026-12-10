@@ -57,6 +57,30 @@ Probes use the same chunked GATT transport as chat. Android confirms **LE Coded*
 directions and exposes **S8** as the requested coding preference. Its PHY callback does
 not report the actual S2/S8 coding on air. The **1M** signal is the comparison beacon.
 
+### Detailed logging
+
+**Detailed logging** is on by default in the test build. Use **Show detailed events** on
+**Transmission** to inspect the live trace or **Export log** to save it with the regular events.
+The export uses UTC timestamps. Trace entries also include milliseconds since boot.
+
+| Category | What it records |
+| --- | --- |
+| DISCOVERY | Scan and advertising activity, first sightings, rate-limited per-peer RSSI and advertised TX power, and signals going quiet |
+| GATT | Connection status, MTU, service discovery, notification setup, connection priority and PHY requests and results |
+| FRAME | Each frame's queue, GATT chunk submissions and completions, receive assembly, protocol decode, bytes, timing, and probe or message ID |
+| ROUTING | Connection deferrals, send-window decisions, receipt deadlines and retry delays |
+| DEVICE | Service and activity transitions, permissions, wake lock, screen, battery and power state, and periodic mesh status |
+
+Match a transmit and receive across devices by probe or message ID. Within one phone, use
+the link ID and TX or RX sequence to follow individual chunks. The log captures app and Android
+callback events. GATT completion measures the Bluetooth stack, and delivery is confirmed by the
+peer's receipt. Frame traces contain metadata, without message text, raw frame bytes, or keys.
+
+The app samples beacon diagnostics at most once per second per peer and PHY. It batches
+detailed writes away from the BLE threads, and prunes detailed entries older than roughly
+the most recent 250,000 log rows. A trace-buffer overflow or pruning appears in the log.
+Pausing detailed logging keeps the normal probe, connection, and message logs running.
+
 ## Screens
 
 - **Chat.** Read and send public messages in **Nearby chat**, or tap **New chat** to pick a person.
@@ -158,7 +182,7 @@ can't link at all.
   connection event. While data flows, the central requests the short connection interval
   (`CONNECTION_PRIORITY_HIGH`), and goes back to balanced after 20 s idle. Control frames go
   ahead of queued data between frames. The ACK timer starts when the final data chunk completes.
-- **Timing in the log (`DEBUG`):** `sent N B … in K chunk(s): X ms on air, Y ms queued` and
+- **Timing in the log (`DEBUG`):** `sent N B … in K chunk(s): X ms through GATT, Y ms queued` and
   `received N B … over X ms` for each message-sized frame. Each receipt line ends with
   `ACK X s after first send, N send(s)`.
 - **Handshake:** each side sends `deviceId(8) ‖ nonce(16)`. The link token is

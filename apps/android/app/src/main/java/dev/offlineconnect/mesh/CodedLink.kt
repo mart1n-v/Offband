@@ -21,6 +21,8 @@ import dev.offlineconnect.crypto.Crypto
 import dev.offlineconnect.data.EventCategory
 import dev.offlineconnect.data.EventLog
 import dev.offlineconnect.proto.MAX_FRAME_BYTES
+import dev.offlineconnect.proto.Frame
+import dev.offlineconnect.proto.FrameCodec
 import java.io.ByteArrayOutputStream
 import java.security.SecureRandom
 import java.util.concurrent.ConcurrentHashMap
@@ -52,7 +54,7 @@ class CodedLink(
 
     interface Listener {
         fun onCodedLinkUp(key: String, hint: String, incoming: Boolean, token: ByteArray)
-        fun onCodedBytes(key: String, bytes: ByteArray, receivedAtMs: Long, receivedElapsedMs: Long)
+        fun onCodedBytes(key: String, bytes: ByteArray, sequence: Int, receivedAtMs: Long, receivedElapsedMs: Long)
         fun onCodedDataSent(key: String, messageId: String)
         fun onCodedLinkDown(key: String, reason: String)
         fun onCodedConnectFailed(hint: String, reason: String)
@@ -79,6 +81,8 @@ class CodedLink(
         var busySince = 0L
         var inStartedAt = 0L
         var inChunks = 0
+        var rxSequence = 0
+        var txSequence = 0
         var fastInterval = false
         var lastDataAt = 0L
         /** When the stack first refused the chunk at the head of the queue (0 = not refused). */
@@ -91,7 +95,9 @@ class CodedLink(
     /** One queued frame, for timing logs and the engine's "anything still queued?" check. */
     private class OutFrame(
         val bytes: Int, val chunks: List<ByteArray>, val enqueuedAt: Long, val isFrame: Boolean, val messageId: String?,
+        val kind: String, val sequence: Int,
     ) {
+        val isData get() = kind == "DATA"
         var firstSentAt = 0L
         var doneChunks = 0
     }
@@ -106,6 +112,7 @@ class CodedLink(
     private var serverGeneration = 0L
     private var nextServerAttempt = 0L
     private var nextLinkId = 0L
+    private val linkGroup = UUID.randomUUID().toString().take(8)
     private val sightings = HashMap<String, BluetoothDevice>() // device ID hint -> last Coded sighting
     private val conns = HashMap<String, Conn>() // link key -> connection
     private var running = false
@@ -137,19 +144,32 @@ class CodedLink(
     }
 
     /** A Coded PHY beacon from [hint] was heard; remember where to connect. */
-    fun seen(hint: String, device: BluetoothDevice) = h.post { sightings[hint] = device }
+    fun seen(hint: String, device: BluetoothDevice) = h.post {
+        val previous = sightings.put(hint, device)
+        if (previous != null && previous != device) {
+            events.trace(EventCategory.DISCOVERY, hint) { "Peer advertising address changed" }
+        }
+    }
 
     /** Opens a long-range link to [hint] if one isn't already up or being set up. */
     fun connect(hint: String) = h.post {
         if (!running) return@post
-        if (conns.values.any { it.hint == hint }) return@post
-        if (conns.values.any { it.central && !it.up }) return@post // one connection attempt at a time
-        val device = sightings[hint] ?: return@post
+        val device = sightings[hint]
+        val skip = when {
+            conns.values.any { it.hint == hint } -> "already connected or connecting"
+            conns.values.any { it.central && !it.up } -> "another connection is in progress"
+            device == null -> "peer has no current advertising address"
+            conns.containsKey(device.address) -> "address already has a connection"
+            else -> null
+        }
+        if (skip != null || device == null) {
+            events.trace(EventCategory.GATT, hint) { "Connect skipped · $skip" }
+            return@post
+        }
         val address = device.address
-        if (conns.containsKey(address)) return@post
-        val conn = Conn(KEY_PREFIX + address + ":" + ++nextLinkId, device, central = true).also { it.hint = hint }
+        val conn = Conn(nextLinkKey(), device, central = true).also { it.hint = hint }
         conns[address] = conn
-        events.log(EventCategory.CONN, "long-range: connecting to $hint over BLE Coded PHY", peerId = hint)
+        events.log(EventCategory.CONN, "long-range: connecting to $hint over BLE Coded PHY · link=${conn.key}", peerId = hint)
         try {
             conn.gatt = device.connectGatt(
                 context, false, gattCallback, BluetoothDevice.TRANSPORT_LE,
@@ -163,15 +183,23 @@ class CodedLink(
     }
 
     /** Queues one protocol frame. A link that is gone reports itself down instead. */
-    fun send(key: String, frame: ByteArray, messageId: String? = null) = h.post {
-        val conn = conns.values.firstOrNull { it.key == key }
-        if (conn == null || !conn.up) {
-            listener?.onCodedLinkDown(key, "send on a closed long-range link")
-            return@post
+    fun send(key: String, frame: Frame) {
+        val bytes = FrameCodec.encode(frame)
+        val kind = frame.type
+        val messageId = frame.messageId
+        h.post {
+            val conn = conns.values.firstOrNull { it.key == key }
+            if (conn == null || !conn.up) {
+                events.trace(EventCategory.FRAME, messageId = messageId) { "Tx $kind refused · link=$key is closed" }
+                listener?.onCodedLinkDown(key, "send on a closed long-range link")
+                return@post
+            }
+            enqueue(conn, TYPE_FRAME, bytes, kind, messageId)
+            pump(conn)
         }
-        enqueue(conn, TYPE_FRAME, frame, messageId)
-        pump(conn)
     }
+
+    private fun nextLinkKey() = "ble:$linkGroup:${++nextLinkId}"
 
     fun close(key: String) = h.post {
         conns.values.firstOrNull { it.key == key }?.let { teardown(it, "closed", notify = false) }
@@ -217,14 +245,18 @@ class CodedLink(
         if (!registering) {
             events.log(EventCategory.ERROR, "long-range: GATT service registration could not start")
             closeServer()
+        } else {
+            events.trace(EventCategory.GATT) { "GATT server service registration requested" }
         }
     }
 
     private fun closeServer() {
         serverGeneration++
+        if (server != null) events.trace(EventCategory.GATT) { "Closing GATT server" }
         try {
             server?.close()
         } catch (e: Exception) {
+            events.trace(EventCategory.GATT) { "GATT server close failed · ${e.javaClass.simpleName}" }
         }
         server = null
         serverTx = null
@@ -241,9 +273,10 @@ class CodedLink(
 
     private fun serverCallback(generation: Long) = object : BluetoothGattServerCallback() {
         override fun onServiceAdded(status: Int, service: BluetoothGattService) {
-            if (status == BluetoothGatt.GATT_SUCCESS) return
             h.post {
                 if (generation != serverGeneration) return@post
+                events.trace(EventCategory.GATT) { "GATT server service registration callback · status=$status" }
+                if (status == BluetoothGatt.GATT_SUCCESS) return@post
                 events.log(EventCategory.ERROR, "long-range: GATT service registration failed (status $status)")
                 closeServer()
             }
@@ -257,8 +290,9 @@ class CodedLink(
                 if (existing?.central == true) return@post // our own outgoing connection; the client callback owns it
                 if (newState == BluetoothProfile.STATE_CONNECTED) {
                     if (!running || existing != null) return@post
-                    val conn = Conn(KEY_PREFIX + address + ":" + ++nextLinkId, device, central = false)
+                    val conn = Conn(nextLinkKey(), device, central = false)
                     conns[address] = conn
+                    traceGatt(conn) { "Peripheral connected · status=$status" }
                     onPeripheralConnected?.invoke()
                     watchHandshake(conn)
                 } else if (newState == BluetoothProfile.STATE_DISCONNECTED && existing != null) {
@@ -268,7 +302,12 @@ class CodedLink(
         }
 
         override fun onMtuChanged(device: BluetoothDevice, mtu: Int) {
-            h.post { if (generation == serverGeneration) conns[device.address]?.takeIf { !it.central }?.mtu = mtu }
+            h.post {
+                if (generation != serverGeneration) return@post
+                val conn = conns[device.address]?.takeIf { !it.central } ?: return@post
+                traceGatt(conn) { "Peripheral MTU changed · mtu=$mtu previous=${conn.mtu}" }
+                conn.mtu = mtu
+            }
         }
 
         override fun onDescriptorWriteRequest(
@@ -279,7 +318,11 @@ class CodedLink(
                 if (generation != serverGeneration) return@post
                 if (responseNeeded) respond(device, requestId)
                 val conn = conns[device.address]?.takeIf { !it.central } ?: return@post
-                if (descriptor.uuid == CCCD && value?.contentEquals(BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE) == true) {
+                val enable = descriptor.uuid == CCCD && value?.contentEquals(BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE) == true
+                traceGatt(conn) {
+                    "Descriptor write · notificationsEnabled=$enable prepared=$preparedWrite responseNeeded=$responseNeeded offset=$offset"
+                }
+                if (enable) {
                     conn.ready = true
                     requestCodedPhy(conn)
                     advanceHandshake(conn)
@@ -326,8 +369,11 @@ class CodedLink(
 
     private fun respond(device: BluetoothDevice, requestId: Int) {
         try {
-            server?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, 0, null)
+            if (server?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, 0, null) != true) {
+                events.trace(EventCategory.GATT, conns[device.address]?.hint) { "GATT response rejected · requestId=$requestId" }
+            }
         } catch (e: Exception) {
+            events.trace(EventCategory.GATT, conns[device.address]?.hint) { "GATT response failed · requestId=$requestId ${e.javaClass.simpleName}" }
         }
     }
 
@@ -342,8 +388,11 @@ class CodedLink(
                 if (newState == BluetoothProfile.STATE_DISCONNECTED) gatt.close()
                 return
             }
+            traceGatt(conn) { "Central connection state · status=$status state=$newState" }
             if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
-                if (!gatt.requestMtu(MTU)) gatt.discoverServices()
+                val requested = gatt.requestMtu(MTU)
+                traceGatt(conn) { "MTU request · mtu=$MTU accepted=$requested" }
+                if (!requested) discoverServices(conn, gatt)
             } else {
                 teardown(conn, if (conn.up) "remote disconnected or out of range (status $status)" else "connection failed (status $status)", notify = true)
             }
@@ -351,8 +400,9 @@ class CodedLink(
 
         override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
             val conn = connOf(gatt) ?: return
+            traceGatt(conn) { "Central MTU callback · status=$status mtu=$mtu previous=${conn.mtu}" }
             if (status == BluetoothGatt.GATT_SUCCESS) conn.mtu = mtu
-            if (!gatt.discoverServices()) teardown(conn, "service discovery could not start", notify = true)
+            if (!discoverServices(conn, gatt)) teardown(conn, "service discovery could not start", notify = true)
         }
 
         override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
@@ -361,12 +411,15 @@ class CodedLink(
             val rx = service?.getCharacteristic(RX)
             val tx = service?.getCharacteristic(TX)
             val cccd = tx?.getDescriptor(CCCD)
+            traceGatt(conn) {
+                "Service discovery callback · status=$status service=${service != null} rx=${rx != null} tx=${tx != null} cccd=${cccd != null}"
+            }
             if (status != BluetoothGatt.GATT_SUCCESS || rx == null || cccd == null) {
                 teardown(conn, "peer has no Offline Connect long-range service", notify = true)
                 return
             }
             conn.rx = rx
-            gatt.setCharacteristicNotification(tx, true)
+            val localNotifications = gatt.setCharacteristicNotification(tx, true)
             val ok = if (Build.VERSION.SDK_INT >= 33) {
                 gatt.writeDescriptor(cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE) == BluetoothStatusCodes.SUCCESS
             } else {
@@ -375,11 +428,13 @@ class CodedLink(
                 @Suppress("DEPRECATION")
                 gatt.writeDescriptor(cccd)
             }
+            traceGatt(conn) { "Enable notifications requested · localAccepted=$localNotifications descriptorWriteAccepted=$ok" }
             if (!ok) teardown(conn, "could not enable notifications", notify = true)
         }
 
         override fun onDescriptorWrite(gatt: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
             val conn = connOf(gatt) ?: return
+            traceGatt(conn) { "Descriptor write callback · status=$status" }
             if (status != BluetoothGatt.GATT_SUCCESS) {
                 teardown(conn, "enabling notifications failed (status $status)", notify = true)
                 return
@@ -419,39 +474,61 @@ class CodedLink(
         }
     }
 
+    private fun discoverServices(conn: Conn, gatt: BluetoothGatt): Boolean {
+        val started = gatt.discoverServices()
+        traceGatt(conn) { "GATT service discovery requested · accepted=$started" }
+        return started
+    }
+
     // ------------------------------------------------------------------ chunking and handshake
 
     private fun sendHandshake(conn: Conn) {
         if (conn.handshakeSent) return
         conn.handshakeSent = true
-        enqueue(conn, TYPE_HANDSHAKE, hexToBytes(selfId) + conn.nonce)
+        enqueue(conn, TYPE_HANDSHAKE, hexToBytes(selfId) + conn.nonce, "HANDSHAKE", null)
         pump(conn)
     }
 
-    private fun enqueue(conn: Conn, type: Int, payload: ByteArray, messageId: String? = null) {
+    private fun enqueue(conn: Conn, type: Int, payload: ByteArray, kind: String, messageId: String?) {
         val chunks = Chunks.split(payload, conn.mtu, type)
-        val frame = OutFrame(payload.size, chunks, SystemClock.elapsedRealtime(), type == TYPE_FRAME, messageId)
-        if (messageId == null) conn.controls.addLast(frame) else conn.data.addLast(frame)
+        val frame = OutFrame(payload.size, chunks, SystemClock.elapsedRealtime(), type == TYPE_FRAME, messageId, kind, ++conn.txSequence)
+        if (frame.isData) conn.data.addLast(frame) else conn.controls.addLast(frame)
         if (type == TYPE_FRAME) queuedFrames.merge(conn.key, 1, Int::plus)
-        if (messageId != null) markData(conn)
+        traceTx(conn, frame) {
+            "Queued · bytes=${frame.bytes} chunks=${chunks.size} mtu=${conn.mtu} controlQueue=${conn.controls.size} dataQueue=${conn.data.size}"
+        }
+        if (frame.isData) markData(conn)
     }
 
     /** The stack finished sending the in-flight chunk: account for it and send the next one. */
     private fun chunkDone(conn: Conn) {
+        val completedAt = SystemClock.elapsedRealtime()
+        val submittedAt = conn.busySince
         conn.busySince = 0
-        val frame = conn.sending ?: return
+        val frame = conn.sending
+        if (frame == null) {
+            traceGatt(conn) { "Send completion callback with no active frame" }
+            return
+        }
+        traceTx(conn, frame) {
+            "Chunk ${frame.doneChunks + 1}/${frame.chunks.size} completed · callbackMs=" +
+                if (submittedAt == 0L) "unknown" else (completedAt - submittedAt).toString()
+        }
         if (++frame.doneChunks == frame.chunks.size) {
             conn.sending = null
             if (frame.isFrame) queuedFrames.computeIfPresent(conn.key) { _, n -> (n - 1).takeIf { it > 0 } }
-            frame.messageId?.let { listener?.onCodedDataSent(conn.key, it) }
+            if (frame.isData) frame.messageId?.let { listener?.onCodedDataSent(conn.key, it) }
+            traceTx(conn, frame) {
+                "Frame completed · bytes=${frame.bytes} queueMs=${frame.firstSentAt - frame.enqueuedAt} " +
+                    "gattMs=${completedAt - frame.firstSentAt} remaining=${queued(conn.key)}"
+            }
             if (frame.bytes >= DATA_FRAME_BYTES) {
-                val now = SystemClock.elapsedRealtime()
                 events.log(
                     EventCategory.DEBUG,
                     "long-range: sent ${frame.bytes} B to ${conn.hint} in ${frame.chunks.size} chunk(s): " +
-                        "${now - frame.firstSentAt} ms on air, ${frame.firstSentAt - frame.enqueuedAt} ms queued " +
-                        "(MTU ${conn.mtu}, ${if (conn.fastInterval) "fast" else "balanced"} interval, ${queued(conn.key)} frame(s) still queued)",
-                    peerId = conn.hint,
+                        "${completedAt - frame.firstSentAt} ms through GATT, ${frame.firstSentAt - frame.enqueuedAt} ms queued " +
+                        "(MTU ${conn.mtu}, ${queued(conn.key)} frame(s) still queued)",
+                    peerId = conn.hint, messageId = frame.messageId,
                 )
             }
         }
@@ -469,8 +546,10 @@ class CodedLink(
         val ok = try {
             gatt.requestConnectionPriority(if (fast) BluetoothGatt.CONNECTION_PRIORITY_HIGH else BluetoothGatt.CONNECTION_PRIORITY_BALANCED)
         } catch (e: Exception) {
+            traceGatt(conn) { "Connection priority request threw ${e.javaClass.simpleName}" }
             false
         }
+        traceGatt(conn) { "Connection priority requested · priority=${if (fast) "high" else "balanced"} accepted=$ok" }
         if (ok) conn.fastInterval = fast
         if (fast) conn.lastDataAt = SystemClock.elapsedRealtime()
     }
@@ -492,12 +571,19 @@ class CodedLink(
         val now = SystemClock.elapsedRealtime()
         when (result) {
             SEND_OK -> {
+                if (conn.refusedSince != 0L) {
+                    traceTx(conn, frame) { "Stack busy cleared · busyMs=${now - conn.refusedSince}" }
+                }
                 conn.refusedSince = 0
                 conn.busySince = now
                 if (frame.firstSentAt == 0L) frame.firstSentAt = now
+                traceTx(conn, frame) { "Chunk ${frame.doneChunks + 1}/${frame.chunks.size} submitted · bytes=${chunk.size}" }
             }
             SEND_BUSY -> {
-                if (conn.refusedSince == 0L) conn.refusedSince = now
+                if (conn.refusedSince == 0L) {
+                    conn.refusedSince = now
+                    traceTx(conn, frame) { "Stack busy · chunk=${frame.doneChunks + 1} retryInMs=$RETRY_PUMP_MS" }
+                }
                 if (now - conn.refusedSince > OP_TIMEOUT_MS) {
                     events.log(EventCategory.ERROR, "long-range: Bluetooth stack refused to send to ${conn.hint} for ${OP_TIMEOUT_MS / 1000}s", peerId = conn.hint)
                     teardown(conn, "send stalled", notify = true)
@@ -556,7 +642,10 @@ class CodedLink(
     }
 
     private fun receive(conn: Conn, chunk: ByteArray) {
-        if (chunk.isEmpty()) return
+        if (chunk.isEmpty()) {
+            traceGatt(conn) { "Ignored empty incoming chunk" }
+            return
+        }
         val header = chunk[0].toInt() and 0xff
         val type = header and 0x7f
         val last = header and 0x80 != 0
@@ -567,9 +656,11 @@ class CodedLink(
         if (conn.inType == -1) {
             conn.inStartedAt = SystemClock.elapsedRealtime()
             conn.inChunks = 0
+            conn.rxSequence++
         }
         conn.inType = type
         conn.inChunks++
+        traceRx(conn) { "Chunk ${conn.inChunks} received · type=$type bytes=${chunk.size} last=$last" }
         conn.inBuf.write(chunk, 1, chunk.size - 1)
         if (conn.inBuf.size() > MAX_FRAME_BYTES + 64) {
             teardown(conn, "protocol error: frame too large", notify = true)
@@ -581,6 +672,9 @@ class CodedLink(
         val payload = conn.inBuf.toByteArray()
         conn.inBuf.reset()
         conn.inType = -1
+        traceRx(conn) {
+            "Frame assembled · type=$type bytes=${payload.size} chunks=${conn.inChunks} assemblyMs=${receivedElapsedMs - conn.inStartedAt}"
+        }
         if (payload.size >= DATA_FRAME_BYTES) {
             markData(conn)
             events.log(
@@ -593,7 +687,7 @@ class CodedLink(
         when (type) {
             TYPE_HANDSHAKE -> onHandshake(conn, payload)
             TYPE_FRAME -> if (conn.up && conn.coded) {
-                listener?.onCodedBytes(conn.key, payload, receivedAtMs, receivedElapsedMs)
+                listener?.onCodedBytes(conn.key, payload, conn.rxSequence, receivedAtMs, receivedElapsedMs)
             } else {
                 teardown(conn, "frame before Coded handshake", notify = true)
             }
@@ -602,7 +696,10 @@ class CodedLink(
     }
 
     private fun onHandshake(conn: Conn, payload: ByteArray) {
-        if (conn.peerNonce != null) return
+        if (conn.peerNonce != null) {
+            traceGatt(conn) { "Ignored repeated transport handshake" }
+            return
+        }
         if (payload.size != 24) {
             teardown(conn, "protocol error: bad handshake", notify = true)
             return
@@ -618,6 +715,7 @@ class CodedLink(
         }
         conn.hint = hint
         conn.peerNonce = peerNonce
+        traceGatt(conn) { "Peer transport handshake accepted" }
         advanceHandshake(conn)
     }
 
@@ -645,6 +743,7 @@ class CodedLink(
     private fun requestCodedPhy(conn: Conn) {
         val mask = BluetoothDevice.PHY_LE_CODED_MASK
         val option = BluetoothDevice.PHY_OPTION_S8
+        traceGatt(conn) { "Requesting LE Coded in both directions · S8 preferred" }
         try {
             if (conn.central) {
                 conn.gatt?.setPreferredPhy(mask, mask, option)
@@ -659,6 +758,7 @@ class CodedLink(
     }
 
     private fun updatePhy(conn: Conn, txPhy: Int, rxPhy: Int, status: Int) {
+        traceGatt(conn) { "PHY callback · tx=${phyName(txPhy)}($txPhy) rx=${phyName(rxPhy)}($rxPhy) status=$status" }
         if (status != BluetoothGatt.GATT_SUCCESS) return
         val label = when {
             txPhy == rxPhy && txPhy == BluetoothDevice.PHY_LE_CODED -> CODED_PHY_LABEL
@@ -676,6 +776,10 @@ class CodedLink(
 
     private fun teardown(conn: Conn, reason: String, notify: Boolean) {
         if (conns[conn.device.address] !== conn) return
+        traceGatt(conn) {
+            "Closing connection · reason=$reason up=${conn.up} ready=${conn.ready} phy=${conn.phy} mtu=${conn.mtu} " +
+                "queued=${queued(conn.key)} tx=${conn.sending?.sequence} rxChunks=${if (conn.inType == -1) 0 else conn.inChunks}"
+        }
         conns.remove(conn.device.address)
         queuedFrames.remove(conn.key)
         try {
@@ -688,6 +792,7 @@ class CodedLink(
                 server?.cancelConnection(conn.device)
             }
         } catch (e: Exception) {
+            traceGatt(conn) { "Connection cleanup threw ${e.javaClass.simpleName}" }
         }
         if (!notify) return
         when {
@@ -715,6 +820,17 @@ class CodedLink(
 
     private fun hexToBytes(hex: String) = hex.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
 
+    private fun traceGatt(conn: Conn, text: () -> String) =
+        events.trace(EventCategory.GATT, conn.hint) { "link=${conn.key} ${text()}" }
+
+    private fun traceRx(conn: Conn, text: () -> String) =
+        events.trace(EventCategory.FRAME, conn.hint) { "link=${conn.key} rx=${conn.rxSequence} ${text()}" }
+
+    private fun traceTx(conn: Conn, frame: OutFrame, text: () -> String) =
+        events.trace(EventCategory.FRAME, conn.hint, frame.messageId) {
+            "link=${conn.key} tx=${frame.sequence} ${frame.kind} ${text()}"
+        }
+
     private fun phyName(phy: Int) = when (phy) {
         BluetoothDevice.PHY_LE_1M -> "1M"
         BluetoothDevice.PHY_LE_2M -> "2M"
@@ -723,7 +839,6 @@ class CodedLink(
     }
 
     companion object {
-        const val KEY_PREFIX = "ble:"
         const val CODED_PHY_LABEL = "LE Coded (S8 requested)"
         val SERVICE: UUID = UUID.fromString("7f3c1e2b-5b4d-4c6e-9a8b-0f1e2d3c4b5b")
         val RX: UUID = UUID.fromString("7f3c1e2c-5b4d-4c6e-9a8b-0f1e2d3c4b5b")
