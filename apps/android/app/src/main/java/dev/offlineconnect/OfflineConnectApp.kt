@@ -1,0 +1,78 @@
+package dev.offlineconnect
+
+import android.app.Application
+import android.content.Context
+import android.content.SharedPreferences
+import dev.offlineconnect.data.Db
+import dev.offlineconnect.data.EventLog
+import dev.offlineconnect.data.MessageStore
+import dev.offlineconnect.data.People
+import dev.offlineconnect.identity.IdentityStore
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+
+class OfflineConnectApp : Application() {
+    override fun onCreate() {
+        super.onCreate()
+        Graph.init(this)
+    }
+}
+
+/** Process-wide singletons shared by the activity and the foreground service. */
+object Graph {
+    lateinit var db: Db
+        private set
+    lateinit var messages: MessageStore
+        private set
+    lateinit var events: EventLog
+        private set
+    lateinit var people: People
+        private set
+    lateinit var identity: IdentityStore
+        private set
+    lateinit var settings: Settings
+        private set
+
+    fun init(context: Context) {
+        if (::db.isInitialized) return
+        val app = context.applicationContext
+        db = Db(app)
+        messages = MessageStore(db)
+        events = EventLog(db)
+        people = People(db)
+        identity = IdentityStore(app)
+        settings = Settings(app.getSharedPreferences("settings", Context.MODE_PRIVATE))
+    }
+}
+
+class Settings(private val prefs: SharedPreferences) {
+    /** True between "Start networking" and "Stop networking"; lets a sticky restart resume. */
+    var networkingEnabled: Boolean
+        get() = prefs.getBoolean(KEY_ENABLED, false)
+        set(value) {
+            prefs.edit().putBoolean(KEY_ENABLED, value).apply()
+        }
+
+    private val suppressState = MutableStateFlow(prefs.getBoolean(KEY_SUPPRESS_ACK, false))
+
+    /** Debug builds only: withhold the ACK for the next new text addressed here, then disconnect. */
+    val suppressNextAck: StateFlow<Boolean> = suppressState
+
+    fun setSuppressNextAck(armed: Boolean) {
+        prefs.edit().putBoolean(KEY_SUPPRESS_ACK, armed).commit()
+        suppressState.value = armed
+    }
+
+    /** RSSI measured at 1 m for the distance estimate on the Range tab. */
+    var rangeRef1m: Int
+        get() = prefs.getInt(KEY_REF_1M, dev.offlineconnect.mesh.Proximity.DEFAULT_REF_1M)
+        set(value) {
+            prefs.edit().putInt(KEY_REF_1M, value).apply()
+        }
+
+    private companion object {
+        const val KEY_REF_1M = "range_ref_1m"
+        const val KEY_ENABLED = "networking_enabled"
+        const val KEY_SUPPRESS_ACK = "debug_suppress_next_ack"
+    }
+}
