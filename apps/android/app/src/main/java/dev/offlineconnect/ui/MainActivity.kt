@@ -64,6 +64,7 @@ import dev.offlineconnect.mesh.MeshService
 import dev.offlineconnect.mesh.MeshStatus
 import dev.offlineconnect.proto.EVERYONE
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -77,7 +78,7 @@ class MainActivity : ComponentActivity() {
 }
 
 private enum class Screen(val title: String, val glyph: Glyph) {
-    Chat("Chat", Glyph.Chat), Map("Map", Glyph.Map), Settings("Settings", Glyph.Settings),
+    Transmission("Transmission", Glyph.Signal), Chat("Chat", Glyph.Chat), Settings("Settings", Glyph.Settings),
 }
 
 @Composable
@@ -90,7 +91,7 @@ private fun OfflineConnect() {
     val people = dbState(emptyList(), me?.deviceId) { me?.let { Graph.people.all(it.deviceId) }.orEmpty() }
     var missing by remember { mutableStateOf(Permissions.missing(context)) }
     var startAfterPermission by rememberSaveable { mutableStateOf(false) }
-    var screen by rememberSaveable { mutableStateOf(Screen.Chat) }
+    var screen by rememberSaveable { mutableStateOf(Screen.Transmission) }
     var thread by rememberSaveable { mutableStateOf<String?>(null) }
     var choosing by rememberSaveable { mutableStateOf(false) }
     var editingProfile by rememberSaveable { mutableStateOf(false) }
@@ -189,7 +190,11 @@ private fun OfflineConnect() {
                         onThread = { thread = it },
                     )
                 }
-                Screen.Map -> MapScreen()
+                Screen.Transmission -> TransmissionScreen(
+                    me = current, people = people, status = status, active = engine != null, missing = missing,
+                    onProfile = { editingProfile = true },
+                    onNetworking = { enabled -> if (enabled) requestPermissions(start = true) else MeshService.stop(context) },
+                )
                 Screen.Settings -> SettingsScreen(
                     me = current, people = people, status = status, active = engine != null, missing = missing,
                     onProfile = { editingProfile = true },
@@ -299,8 +304,13 @@ private fun ProfileDialog(me: Identity?, onDismiss: () -> Unit) {
 }
 
 @Composable
-internal fun <T> dbState(initial: T, key: Any? = Unit, query: () -> T): T {
-    val version by Changes.version.collectAsStateWithLifecycle()
+internal fun <T> dbState(
+    initial: T,
+    key: Any? = Unit,
+    changes: StateFlow<Long> = Changes.version,
+    query: () -> T,
+): T {
+    val version by changes.collectAsStateWithLifecycle()
     val value by produceState(initial, key, version) { value = withContext(Dispatchers.IO) { query() } }
     return value
 }

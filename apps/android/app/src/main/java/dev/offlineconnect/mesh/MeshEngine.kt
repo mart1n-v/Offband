@@ -14,6 +14,7 @@ import dev.offlineconnect.data.EventCategory.CONN
 import dev.offlineconnect.data.EventCategory.DEBUG
 import dev.offlineconnect.data.EventCategory.ERROR
 import dev.offlineconnect.data.EventCategory.OFFER
+import dev.offlineconnect.data.EventCategory.PROBE
 import dev.offlineconnect.data.EventCategory.RADIO
 import dev.offlineconnect.data.EventCategory.RETRY
 import dev.offlineconnect.data.EventCategory.STORE
@@ -35,7 +36,9 @@ import dev.offlineconnect.proto.PROTOCOL_VERSION
 import dev.offlineconnect.proto.ProtocolException
 import dev.offlineconnect.proto.isValidDeviceId
 import java.security.KeyPair
+import java.time.Instant
 import java.util.Base64
+import java.util.UUID
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 
@@ -48,7 +51,10 @@ data class PeerLinkInfo(
     val inFlight: Int,
     /** Transport and PHY, e.g. "BLE long range · LE Coded (S8 requested)". */
     val medium: String = "?",
+    val probes: ProbeCounts = ProbeCounts(),
 )
+
+data class ProbeCounts(val confirmed: Int = 0, val unconfirmed: Int = 0, val pending: Int = 0)
 
 data class MeshStatus(
     val running: Boolean = false,
@@ -93,6 +99,8 @@ class MeshEngine(
         val firstSentAt: Long = SystemClock.elapsedRealtime(),
     )
 
+    private data class PendingProbe(val id: String, val sentAtMs: Long, val sentElapsedMs: Long)
+
     private class Link(val endpointId: String, var hintId: String) {
         var state = LinkState.CONNECTED
         var incoming = false
@@ -109,6 +117,10 @@ class MeshEngine(
         /** Last time any bytes arrived from the peer, pings included: proof the link is alive. */
         var lastHeard = connectedAt
         var lastPing = 0L
+        var nextProbeAt = 0L
+        var pendingProbe: PendingProbe? = null
+        var probesConfirmed = 0
+        var probesUnconfirmed = 0
         val label get() = peerId ?: "$hintId?"
     }
 
@@ -202,8 +214,8 @@ class MeshEngine(
             h.post { onLinkUp(key, hint, incoming, token) }
         }
 
-        override fun onCodedBytes(key: String, bytes: ByteArray) {
-            h.post { onBytes(key, bytes) }
+        override fun onCodedBytes(key: String, bytes: ByteArray, receivedAtMs: Long, receivedElapsedMs: Long) {
+            h.post { onBytes(key, bytes, receivedAtMs, receivedElapsedMs) }
         }
 
         override fun onCodedDataSent(key: String, messageId: String) {
@@ -275,8 +287,12 @@ class MeshEngine(
     }
 
     private fun logLinkEnd(link: Link, reason: String) {
+        failProbe(link, "link ended: $reason")
         val secs = (SystemClock.elapsedRealtime() - link.since) / 1000
-        log(CONN, "link ended with ${link.label} after ${secs}s: $reason", peerId = link.peerId ?: link.hintId)
+        val summary = if (link.peerId == null) "" else {
+            " [probes: ${link.probesConfirmed} confirmed, ${link.probesUnconfirmed} unconfirmed]"
+        }
+        log(CONN, "link ended with ${link.label} after ${secs}s: $reason$summary", peerId = link.peerId ?: link.hintId)
     }
 
     // CodedLink only reports a connection after both directions confirm this PHY.
@@ -346,7 +362,7 @@ class MeshEngine(
 
     // ---------------------------------------------------------------- frames
 
-    private fun onBytes(key: String, bytes: ByteArray) {
+    private fun onBytes(key: String, bytes: ByteArray, receivedAtMs: Long, receivedElapsedMs: Long) {
         val link = links[key] ?: return
         val frame = try {
             FrameCodec.decode(bytes)
@@ -366,12 +382,12 @@ class MeshEngine(
         }
         when (frame) {
             is Frame.Data -> onData(link, frame)
-            is Frame.AuthenticatedControl -> onControl(link, frame)
+            is Frame.AuthenticatedControl -> onControl(link, frame, receivedAtMs, receivedElapsedMs)
             is Frame.Hello -> Unit
         }
     }
 
-    private fun onControl(link: Link, frame: Frame.AuthenticatedControl) {
+    private fun onControl(link: Link, frame: Frame.AuthenticatedControl, receivedAtMs: Long, receivedElapsedMs: Long) {
         if (link.controls?.verify(frame) != true) {
             disconnect(link, "invalid or replayed ${frame.type}")
             return
@@ -382,8 +398,55 @@ class MeshEngine(
             is Control.Busy -> onBusy(link, control.messageId)
             Control.Ping -> sendControl(link, Control.Pong)
             Control.Pong -> Unit
+            is Control.Probe -> {
+                sendControl(link, Control.ProbeReceipt(control.messageId, receivedAtMs))
+                val delta = receivedAtMs - control.timestampMs
+                log(
+                    PROBE, "Received · ${probeTimes(control.timestampMs, receivedAtMs)} · wall delta $delta ms · $medium",
+                    link.peerId, control.messageId,
+                )
+            }
+            is Control.ProbeReceipt -> confirmProbe(link, control, receivedElapsedMs)
         }
     }
+
+    private fun tickProbe(link: Link, now: Long) {
+        link.pendingProbe?.let {
+            if (now - it.sentElapsedMs < PROBE_TIMEOUT_MS) return
+            failProbe(link, "no receipt within ${PROBE_TIMEOUT_MS / 1000} s")
+        }
+        if (!settings.sendProbes.value || now < link.nextProbeAt || coded.queued(link.endpointId) != 0) return
+        val id = UUID.randomUUID().toString()
+        val sent = PendingProbe(id, System.currentTimeMillis(), SystemClock.elapsedRealtime())
+        link.pendingProbe = sent
+        link.nextProbeAt = now + PROBE_INTERVAL_MS
+        sendControl(link, Control.Probe(id, sent.sentAtMs))
+        log(PROBE, "Sent · sent ${Instant.ofEpochMilli(sent.sentAtMs)} · $medium", link.peerId, id)
+    }
+
+    private fun confirmProbe(link: Link, receipt: Control.ProbeReceipt, receivedElapsedMs: Long) {
+        val sent = link.pendingProbe?.takeIf { it.id == receipt.messageId } ?: return
+        val rtt = receivedElapsedMs - sent.sentElapsedMs
+        if (rtt >= PROBE_TIMEOUT_MS) {
+            failProbe(link, "receipt arrived after $rtt ms")
+            return
+        }
+        link.pendingProbe = null
+        link.probesConfirmed++
+        val delta = receipt.timestampMs - sent.sentAtMs
+        val oneWay = if (delta in 0..rtt) "one-way estimate $delta ms" else "clock mismatch (wall delta $delta ms)"
+        log(PROBE, "Confirmed · ${probeTimes(sent.sentAtMs, receipt.timestampMs)} · $oneWay · RTT $rtt ms · $medium", link.peerId, sent.id)
+    }
+
+    private fun failProbe(link: Link, reason: String) {
+        val sent = link.pendingProbe ?: return
+        link.pendingProbe = null
+        link.probesUnconfirmed++
+        log(PROBE, "Unconfirmed · sent ${Instant.ofEpochMilli(sent.sentAtMs)} · $reason · $medium", link.peerId, sent.id)
+    }
+
+    private fun probeTimes(sentAtMs: Long, receivedAtMs: Long): String =
+        "sent ${Instant.ofEpochMilli(sentAtMs)} · received ${Instant.ofEpochMilli(receivedAtMs)}"
 
     private fun onData(link: Link, f: Frame.Data) {
         val peer = link.peerId ?: return
@@ -596,6 +659,7 @@ class MeshEngine(
                         }
                         retryOutstanding(link, now, wall)
                         if (links[link.endpointId] === link) checkAlive(link, now)
+                        if (links[link.endpointId] === link) tickProbe(link, now)
                     }
                 }
             }
@@ -679,7 +743,11 @@ class MeshEngine(
             codedAvailable = supportsCoded,
             inRange = sightings.keys.toSet(),
             links = links.values.map {
-                PeerLinkInfo(it.endpointId, it.hintId, it.peerId, it.state.name, it.since, it.sent.values.count { out -> out.occupyingSlot }, medium)
+                PeerLinkInfo(
+                    it.endpointId, it.hintId, it.peerId, it.state.name, it.since,
+                    it.sent.values.count { out -> out.occupyingSlot }, medium,
+                    ProbeCounts(it.probesConfirmed, it.probesUnconfirmed, if (it.pendingProbe == null) 0 else 1),
+                )
             }.sortedBy { it.hintId },
         )
     }
@@ -689,6 +757,8 @@ class MeshEngine(
 
     companion object {
         private const val TICK_MS = 1_000L
+        private const val PROBE_INTERVAL_MS = 2_000L
+        private const val PROBE_TIMEOUT_MS = 6_000L
         private const val HELLO_TIMEOUT_MS = 15_000L
         private const val PING_AFTER_MS = 8_000L
         private const val LINK_DEAD_MS = 25_000L

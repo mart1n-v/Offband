@@ -48,12 +48,12 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.offlineconnect.BuildConfig
 import dev.offlineconnect.Graph
-import dev.offlineconnect.data.Changes
 import dev.offlineconnect.data.EventCategory
 import dev.offlineconnect.data.Person
 import dev.offlineconnect.identity.Identity
 import dev.offlineconnect.mesh.MeshService
 import dev.offlineconnect.mesh.MeshStatus
+import dev.offlineconnect.mesh.Proximity.Companion.BEACON_FRESH_MS
 import dev.offlineconnect.mesh.Signal
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.flowOf
@@ -159,7 +159,7 @@ internal fun SettingsScreen(
                     Diagnostics(me, people, status, missing, onReset)
                 }
                 SettingsDivider()
-                SettingsRow("Offline Connect", "Version ${BuildConfig.VERSION_NAME}")
+                SettingsRow("Offline Connect Test", "Version ${BuildConfig.VERSION_NAME}")
             }
         }
     }
@@ -208,29 +208,6 @@ private fun Diagnostics(me: Identity, people: List<Person>, status: MeshStatus, 
     var confirm by remember { mutableStateOf<String?>(null) }
     val carried = dbState(0, me.deviceId) { Graph.messages.countCarried(me.deviceId, System.currentTimeMillis()) }
 
-    fun header() = buildString {
-        appendLine("Offline Connect diagnostics · ${me.name} ${me.deviceId} · ${deviceDescription()}")
-        appendLine("App ${BuildConfig.VERSION_NAME} · exported ${Date()}")
-        appendLine("Radio: BLE Coded PHY ${if (status.codedAvailable) "available" else "unavailable"}")
-        appendLine("Links: " + status.links.joinToString { "${it.peerId ?: it.hintId} ${it.state} [${it.medium}]" }.ifEmpty { "-" })
-        append("Permissions: ${missing.joinToString { Permissions.shortName(it) }.ifEmpty { "all granted" }}")
-    }
-
-    val export = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
-        if (uri == null) return@rememberLauncherForActivityResult
-        val title = header()
-        scope.launch {
-            val result = withContext(Dispatchers.IO) {
-                runCatching {
-                    val text = Graph.events.exportText(title)
-                    context.contentResolver.openOutputStream(uri)?.bufferedWriter(Charsets.UTF_8)?.use { it.write(text) }
-                        ?: error("Could not open the file.")
-                }
-            }
-            Toast.makeText(context, if (result.isSuccess) "Log exported" else "Could not export the log", Toast.LENGTH_SHORT).show()
-        }
-    }
-
     Column(Modifier.fillMaxWidth().padding(horizontal = 15.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         SelectionContainer {
             Text(
@@ -267,11 +244,13 @@ private fun Diagnostics(me: Identity, people: List<Person>, status: MeshStatus, 
             }
         }
         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            OutlinedButton(onClick = { export.launch("offline-connect-${me.shortId}-${System.currentTimeMillis()}.txt") }) { Text("Export log") }
+            DiagnosticsExportButton(me, status, missing)
             TextButton(onClick = {
-                val title = header()
+                val title = diagnosticsHeader(me, status, missing)
                 scope.launch {
-                    val body = withContext(Dispatchers.IO) { title + "\n" + Graph.events.exportText("").takeLast(120_000) }
+                    val body = withContext(Dispatchers.IO) {
+                        title + "\n" + Graph.events.recent(2_000).asReversed().joinToString("\n") { it.format() }.takeLast(120_000)
+                    }
                     val send = Intent(Intent.ACTION_SEND).setType("text/plain")
                         .putExtra(Intent.EXTRA_SUBJECT, "Offline Connect diagnostics")
                         .putExtra(Intent.EXTRA_TEXT, body)
@@ -282,7 +261,7 @@ private fun Diagnostics(me: Identity, people: List<Person>, status: MeshStatus, 
         SettingsDivider()
         SettingsRow("Recent events", "Inspect handoffs and connection errors", expanded = showEvents) { showEvents = !showEvents }
         if (showEvents) {
-            val events = dbState(emptyList()) { Graph.events.recent(20) }
+            val events = dbState(emptyList(), changes = Graph.events.version) { Graph.events.recent(20) }
             if (events.isEmpty()) Text("No events recorded.", style = MaterialTheme.typography.bodySmall)
             events.forEach { event ->
                 SelectionContainer {
@@ -315,7 +294,7 @@ private fun Diagnostics(me: Identity, people: List<Person>, status: MeshStatus, 
                 TextButton(onClick = {
                     confirm = null
                     when (action) {
-                        "Clear log" -> scope.launch(Dispatchers.IO) { Graph.events.clear(); Changes.bump() }
+                        "Clear log" -> scope.launch(Dispatchers.IO) { Graph.events.clear() }
                         "Forget people" -> scope.launch(Dispatchers.IO) {
                             val count = Graph.people.forgetAllExcept(status.authenticatedPeers.toSet())
                             Graph.events.log(EventCategory.STORE, "forgot $count unlinked people")
@@ -328,19 +307,50 @@ private fun Diagnostics(me: Identity, people: List<Person>, status: MeshStatus, 
     }
 }
 
+private fun diagnosticsHeader(me: Identity, status: MeshStatus, missing: List<String>) = buildString {
+    appendLine("Offline Connect Test · ${me.name} ${me.deviceId} · ${deviceDescription()}")
+    appendLine("App ${BuildConfig.VERSION_NAME} · exported ${Date()}")
+    appendLine("Radio: BLE Coded PHY ${if (status.codedAvailable) "available" else "unavailable"}")
+    appendLine("Links: " + status.links.joinToString { "${it.peerId ?: it.hintId} ${it.state} [${it.medium}]" }.ifEmpty { "-" })
+    append("Permissions: ${missing.joinToString { Permissions.shortName(it) }.ifEmpty { "all granted" }}")
+}
+
 @Composable
-private fun SignalTest(people: List<Person>) {
+internal fun DiagnosticsExportButton(me: Identity, status: MeshStatus, missing: List<String>) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val export = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        val title = diagnosticsHeader(me, status, missing)
+        scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    context.contentResolver.openOutputStream(uri)?.bufferedWriter(Charsets.UTF_8)?.use {
+                        Graph.events.writeTo(it, title)
+                    } ?: error("Could not open the file.")
+                }
+            }
+            Toast.makeText(context, if (result.isSuccess) "Log exported" else "Could not export the log", Toast.LENGTH_SHORT).show()
+        }
+    }
+    OutlinedButton(onClick = { export.launch("offline-connect-test-${me.shortId}-${System.currentTimeMillis()}.txt") }) {
+        Text("Export log")
+    }
+}
+
+@Composable
+internal fun SignalTest(people: List<Person>) {
     val proximity by MeshService.proximity.collectAsStateWithLifecycle()
     val signalsFlow = remember(proximity) { proximity?.signals ?: flowOf(emptyMap<String, Signal>()) }
     val signals by signalsFlow.collectAsStateWithLifecycle(emptyMap())
     val scope = rememberCoroutineScope()
     var distance by rememberSaveable { mutableStateOf("") }
     var reference by remember { mutableIntStateOf(Graph.settings.rangeRef1m) }
-    val live = signals.values.filter { it.ageMs() < 10_000 }.sortedByDescending { it.rssi }
+    val live = signals.values.filter { it.ageMs() < BEACON_FRESH_MS }.sortedByDescending { it.rssi }
     if (live.isEmpty()) Text("No nearby signals.", style = MaterialTheme.typography.bodySmall)
     live.forEach { signal ->
-        val coded = signal.coded?.takeIf { it.ageMs() < 10_000 }?.rssi?.let { "$it dBm" } ?: "out of range"
-        val legacy = signal.legacy?.takeIf { it.ageMs() < 10_000 }?.rssi?.let { "$it dBm" } ?: "out of range"
+        val coded = signal.coded?.rssi?.let { "$it dBm" } ?: "out of range"
+        val legacy = signal.legacy?.rssi?.let { "$it dBm" } ?: "out of range"
         val estimate = "%.1f".format(Locale.getDefault(), signal.distanceMeters(reference))
         Text("${peerName(signal.deviceId, people)} · Coded $coded · 1M $legacy · about $estimate m", style = MaterialTheme.typography.bodySmall)
     }
@@ -350,10 +360,13 @@ private fun SignalTest(people: List<Person>) {
             value = distance, onValueChange = { distance = it }, singleLine = true,
             label = { Text("Distance (m)") }, modifier = Modifier.weight(1f),
         )
-        OutlinedButton(enabled = meters != null && live.isNotEmpty(), onClick = {
+        OutlinedButton(enabled = meters != null, onClick = {
             scope.launch(Dispatchers.IO) {
+                if (live.isEmpty()) Graph.events.log(EventCategory.RANGE, "mark at $meters m · no live beacons")
                 live.forEach { signal ->
-                    Graph.events.log(EventCategory.RANGE, "mark at $meters m · Coded RSSI ${signal.coded?.rssi ?: "unavailable"}", signal.deviceId)
+                    val coded = signal.coded?.rssi?.let { "$it dBm" } ?: "out of range"
+                    val legacy = signal.legacy?.rssi?.let { "$it dBm" } ?: "out of range"
+                    Graph.events.log(EventCategory.RANGE, "mark at $meters m · Coded $coded · 1M $legacy", signal.deviceId)
                 }
             }
         }) { Text("Mark") }

@@ -52,7 +52,7 @@ class CodedLink(
 
     interface Listener {
         fun onCodedLinkUp(key: String, hint: String, incoming: Boolean, token: ByteArray)
-        fun onCodedBytes(key: String, bytes: ByteArray)
+        fun onCodedBytes(key: String, bytes: ByteArray, receivedAtMs: Long, receivedElapsedMs: Long)
         fun onCodedDataSent(key: String, messageId: String)
         fun onCodedLinkDown(key: String, reason: String)
         fun onCodedConnectFailed(hint: String, reason: String)
@@ -576,6 +576,8 @@ class CodedLink(
             return
         }
         if (!last) return
+        val receivedElapsedMs = SystemClock.elapsedRealtime()
+        val receivedAtMs = System.currentTimeMillis()
         val payload = conn.inBuf.toByteArray()
         conn.inBuf.reset()
         conn.inType = -1
@@ -584,13 +586,15 @@ class CodedLink(
             events.log(
                 EventCategory.DEBUG,
                 "long-range: received ${payload.size} B from ${conn.hint} in ${conn.inChunks} chunk(s) over " +
-                    "${SystemClock.elapsedRealtime() - conn.inStartedAt} ms",
+                    "${receivedElapsedMs - conn.inStartedAt} ms",
                 peerId = conn.hint,
             )
         }
         when (type) {
             TYPE_HANDSHAKE -> onHandshake(conn, payload)
-            TYPE_FRAME -> if (conn.up && conn.coded) listener?.onCodedBytes(conn.key, payload) else {
+            TYPE_FRAME -> if (conn.up && conn.coded) {
+                listener?.onCodedBytes(conn.key, payload, receivedAtMs, receivedElapsedMs)
+            } else {
                 teardown(conn, "frame before Coded handshake", notify = true)
             }
             else -> teardown(conn, "protocol error: unknown chunk type $type", notify = true)
@@ -721,9 +725,9 @@ class CodedLink(
     companion object {
         const val KEY_PREFIX = "ble:"
         const val CODED_PHY_LABEL = "LE Coded (S8 requested)"
-        val SERVICE: UUID = UUID.fromString("7f3c1e2b-5b4d-4c6e-9a8b-0f1e2d3c4b5a")
-        val RX: UUID = UUID.fromString("7f3c1e2c-5b4d-4c6e-9a8b-0f1e2d3c4b5a")
-        val TX: UUID = UUID.fromString("7f3c1e2d-5b4d-4c6e-9a8b-0f1e2d3c4b5a")
+        val SERVICE: UUID = UUID.fromString("7f3c1e2b-5b4d-4c6e-9a8b-0f1e2d3c4b5b")
+        val RX: UUID = UUID.fromString("7f3c1e2c-5b4d-4c6e-9a8b-0f1e2d3c4b5b")
+        val TX: UUID = UUID.fromString("7f3c1e2d-5b4d-4c6e-9a8b-0f1e2d3c4b5b")
         private val CCCD: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
         private val TOKEN_LABEL = "offline-connect/ble-token/v1".toByteArray(Charsets.UTF_8)
         private const val TYPE_HANDSHAKE = 1

@@ -25,11 +25,41 @@ Install the same APK on each phone. Version 3 peers require version 3 on both en
 An APK upgrade preserves existing identities and saved messages. On first launch the app asks
 for a display name.
 
+## Transmission test build
+
+**Offline Connect Test** installs alongside the regular app. It has its own identity, logs,
+and BLE discovery and GATT UUIDs. Install this APK on every phone in the test.
+
+1. Enable automatic date and time on both phones before going offline. Open **Transmission**,
+   set a display name and tap **Start networking**. Grant the requested Bluetooth and location
+   permissions.
+2. Keep **Send test messages** on to send an authenticated direct probe to each linked phone
+   about every two seconds when the link is idle. Leave it on for both directions, or turn it
+   off on one phone to test a single direction. A phone still answers incoming probes with
+   its switch off. The foreground service continues the test with the screen locked.
+3. Use **Signal and distance** to mark measured distances as you walk apart, including the first
+   point where neither beacon is heard. Watch the confirmed and unconfirmed counts. Walk
+   back toward the other phone to observe reconnection and transmission recovery.
+4. Tap **Export log** on both phones. Match records by probe ID. Each disconnect records
+   the duration and confirmation counts for that link. Live counters restart on reconnect.
+
+The sender records UTC when it submits a probe to the BLE transport. The receiver records
+UTC after the final chunk and returns that timestamp. The confirmed record displays both
+timestamps and a round-trip time measured with the sender's monotonic clock. The one-way
+estimate includes any difference between the phones' clocks. A timestamp outside the
+send-to-receipt window is logged as a clock mismatch. An outstanding probe is marked
+unconfirmed after six seconds without a receipt, or when the link ends. Compare both logs
+to tell whether a probe reached the peer without a receipt returning.
+
+Probes use the same chunked GATT transport as chat. Android confirms **LE Coded** in both
+directions and exposes **S8** as the requested coding preference. Its PHY callback does
+not report the actual S2/S8 coding on air. The **1M** signal is the comparison beacon.
+
 ## Screens
 
 - **Chat.** Read and send public messages in **Nearby chat**, or tap **New chat** to pick a person.
   Private threads combine sent and received messages and show the current handoff status.
-- **Map.** Reserved for emergency reports.
+- **Transmission.** Run continuous probes and inspect timing, link status, and range markers.
 - **Settings.** Edit the display name, start or stop networking, and manage Android permissions
   and battery settings. Expand **Diagnostics** for link status, signal testing, and **Export log**.
   Debug builds show **Suppress next ACK** for testing interrupted handoffs.

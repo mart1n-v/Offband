@@ -8,11 +8,11 @@ android {
     compileSdk = 37
 
     defaultConfig {
-        applicationId = "dev.offlineconnect.demo"
+        applicationId = "dev.offlineconnect.demo.transmission"
         minSdk = 26
         targetSdk = 36
         versionCode = 13
-        versionName = "0.6.4"
+        versionName = "0.6.4-transmission"
     }
 
     buildTypes {

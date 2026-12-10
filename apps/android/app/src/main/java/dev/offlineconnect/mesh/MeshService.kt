@@ -256,7 +256,7 @@ class MeshService : Service() {
 
     private fun createChannel() {
         val channel = NotificationChannel(CHANNEL_ID, getString(R.string.channel_networking), NotificationManager.IMPORTANCE_LOW)
-        channel.description = "Shown while Offline Connect is relaying messages"
+        channel.description = "Shown while the test app is networking"
         getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
     }
 
@@ -272,7 +272,7 @@ class MeshService : Service() {
         val who = Graph.identity.current?.let { "· ${it.name}" } ?: ""
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_mesh)
-            .setContentTitle("Offline Connect networking active $who".trim())
+            .setContentTitle("Offline Connect Test networking active $who".trim())
             .setContentText(text)
             .setOngoing(true)
             .setOnlyAlertOnce(true)

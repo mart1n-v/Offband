@@ -108,6 +108,10 @@ sealed class Control(val type: String) {
     class Busy(override val messageId: String) : Control("BUSY")
     data object Ping : Control("PING")
     data object Pong : Control("PONG")
+
+    sealed class ProbeControl(type: String, override val messageId: String, val timestampMs: Long) : Control(type)
+    class Probe(id: String, sentAtMs: Long) : ProbeControl("PROBE", id, sentAtMs)
+    class ProbeReceipt(id: String, receivedAtMs: Long) : ProbeControl("PROBE_RECEIPT", id, receivedAtMs)
 }
 
 class ProtocolException(message: String) : Exception(message)
@@ -138,7 +142,9 @@ object FrameCodec {
                 o.put("signature", frame.signature)
             }
             is Frame.AuthenticatedControl -> {
-                frame.control.messageId?.let { o.put("messageId", it) }
+                val control = frame.control
+                control.messageId?.let { o.put("messageId", it) }
+                if (control is Control.ProbeControl) o.put("timestampMs", control.timestampMs)
                 o.put("counter", frame.counter)
                 o.put("tag", b64.encodeToString(frame.tag))
             }
@@ -201,6 +207,8 @@ object FrameCodec {
             "BUSY" -> o.authenticated(Control.Busy(o.messageId()))
             "PING" -> o.authenticated(Control.Ping)
             "PONG" -> o.authenticated(Control.Pong)
+            "PROBE" -> o.authenticated(Control.Probe(o.messageId(), o.probeTimestamp()))
+            "PROBE_RECEIPT" -> o.authenticated(Control.ProbeReceipt(o.messageId(), o.probeTimestamp()))
             else -> throw ProtocolException("unknown frame type $type")
         }
     }
@@ -231,5 +239,13 @@ object FrameCodec {
         val tag = bytes("tag")
         if (tag.size != 32) throw ProtocolException("invalid control tag")
         return Frame.AuthenticatedControl(control, counter, tag)
+    }
+
+    private fun JSONObject.probeTimestamp(): Long {
+        val value = opt("timestampMs")
+        if (value !is Int && value !is Long) throw ProtocolException("invalid probe timestamp")
+        val timestamp = (value as Number).toLong()
+        if (timestamp <= 0) throw ProtocolException("invalid probe timestamp")
+        return timestamp
     }
 }

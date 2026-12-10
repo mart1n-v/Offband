@@ -104,11 +104,9 @@ internal fun OfflineTheme(content: @Composable () -> Unit) {
 // Outline icons use the same 24 dp grid and stroke across navigation and actions.
 internal enum class Glyph(val path: String) {
     Chat("M21 11.5a8.5 8.5 0 0 1-8.5 8.5H5l1.4-3.1A8.5 8.5 0 1 1 21 11.5ZM9 10h7m-7 4h5"),
-    Map("M3 5.5 9 3l6 2.5L21 3v15.5L15 21l-6-2.5L3 21V5.5ZM9 3v15.5m6-13V21"),
     Settings("M4 6h7m4 0h5M4 12h2m4 0h10M4 18h10m4 0h2M15 6a2 2 0 1 1-4 0 2 2 0 0 1 4 0Zm-5 6a2 2 0 1 1-4 0 2 2 0 0 1 4 0Zm8 6a2 2 0 1 1-4 0 2 2 0 0 1 4 0Z"),
     Signal("M5 8a10 10 0 0 1 14 0M8 11a5.8 5.8 0 0 1 8 0m-6 3a3 3 0 0 1 4 0m-2 2.5v4"),
     Public("M12 3a9 9 0 1 1 0 18 9 9 0 0 1 0-18ZM3 12h18M12 3c-4 4.5-4 13.5 0 18 4-4.5 4-13.5 0-18Z"),
-    Pin("M19 10c0 5-7 11-7 11s-7-6-7-11a7 7 0 1 1 14 0ZM12 7.5a2.5 2.5 0 1 1 0 5 2.5 2.5 0 0 1 0-5Z"),
     Lock("M7 10V7a5 5 0 0 1 10 0v3M5 10h14v11H5zM12 14v3"),
     Back("M19 12H5m7-7-7 7 7 7"),
     Next("m9 6 6 6-6 6"),

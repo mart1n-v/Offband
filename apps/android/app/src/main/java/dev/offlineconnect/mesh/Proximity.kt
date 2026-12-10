@@ -348,9 +348,9 @@ class Proximity(private val context: Context, private val selfId: String, privat
         val now = SystemClock.elapsedRealtime()
         samples.entries.removeAll { now - (it.value.lastOrNull()?.first ?: 0) > FORGET_MS }
         perPhy.entries.removeAll { now - (it.value.lastOrNull()?.first ?: 0) > FORGET_MS }
-        fun reading(id: String, coded: Boolean): Reading? = perPhy[id to coded]?.takeIf { it.isNotEmpty() }?.let { q ->
-            Reading(q.map { it.second }.sorted()[q.size / 2], q.size, q.last().first)
-        }
+        fun reading(id: String, coded: Boolean): Reading? = perPhy[id to coded]
+            ?.takeIf { it.isNotEmpty() && now - it.last().first < BEACON_FRESH_MS }
+            ?.let { q -> Reading(q.map { it.second }.sorted()[q.size / 2], q.size, q.last().first) }
         _signals.value = samples.mapValues { (id, q) ->
             val values = q.map { it.second }.sorted()
             val (lo, hi) = extremes[id] ?: (values[values.size / 2] to values[values.size / 2])
@@ -360,9 +360,10 @@ class Proximity(private val context: Context, private val selfId: String, privat
 
     companion object {
         /** Random 128-bit UUID identifying Offline Connect beacons. */
-        val SERVICE: ParcelUuid = ParcelUuid(UUID.fromString("7f3c1e2a-5b4d-4c6e-9a8b-0f1e2d3c4b5a"))
+        val SERVICE: ParcelUuid = ParcelUuid(UUID.fromString("7f3c1e2a-5b4d-4c6e-9a8b-0f1e2d3c4b5b"))
         private const val WINDOW = 7
         private const val WINDOW_MS = 8_000L
+        const val BEACON_FRESH_MS = 10_000L
         private const val FORGET_MS = 120_000L
         private const val REFRESH_MS = 10 * 60 * 1000L
         private const val RECOVER_MS = 7_000L

@@ -22,9 +22,11 @@ class ControlSession private constructor(private val txKey: ByteArray, private v
         return true
     }
 
-    private fun tag(key: ByteArray, control: Control, counter: Long): ByteArray = Crypto.hmacSha256(
-        key, Crypto.canonical("offline-connect/v3/control", counter, control.type, control.messageId.orEmpty()),
-    )
+    private fun tag(key: ByteArray, control: Control, counter: Long): ByteArray {
+        val header = Crypto.canonical("offline-connect/v3/control", counter, control.type, control.messageId.orEmpty())
+        val bytes = if (control is Control.ProbeControl) header + Crypto.canonical(control.timestampMs) else header
+        return Crypto.hmacSha256(key, bytes)
+    }
 
     companion object {
         /** Call only after verifying the peer's HELLO signature. */

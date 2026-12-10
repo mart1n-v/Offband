@@ -394,10 +394,3 @@ internal fun EmptyPanel(glyph: Glyph, title: String, body: String, action: Strin
         if (action != null && onAction != null) Button(onClick = onAction) { Text(action) }
     }
 }
-
-@Composable
-internal fun MapScreen() {
-    Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
-        EmptyPanel(Glyph.Pin, "Emergency map", "Emergency reports will appear here.")
-    }
-}
