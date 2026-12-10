@@ -45,18 +45,12 @@ enum class Kind {
     SMS_AUTO_REQUEST,
     SMS_RESULT,
     /** A signed, short-lived availability advertisement. */
-    SMS_AVAILABILITY,
-    INTERNET_INVITE,
-    INTERNET_PACKET;
+    SMS_AVAILABILITY;
 
-    internal val isInternet get() = this == INTERNET_INVITE || this == INTERNET_PACKET
-    val sealed get() = this == DIRECT || this == SMS_REQUEST || this == SMS_AUTO_REQUEST || this == SMS_RESULT ||
-        isInternet
+    val sealed get() = this == DIRECT || this == SMS_REQUEST || this == SMS_AUTO_REQUEST || this == SMS_RESULT
     val ttlMs get() = when (this) {
         SMS_REQUEST, SMS_AUTO_REQUEST -> SMS_REQUEST_TTL_MS
         SMS_AVAILABILITY -> SMS_AVAILABILITY_TTL_MS
-        INTERNET_INVITE -> INTERNET_INVITE_TTL_MS
-        INTERNET_PACKET -> INTERNET_PACKET_TTL_MS
         else -> MESSAGE_TTL_MS
     }
 }
@@ -213,8 +207,7 @@ object FrameCodec {
                 val body = o.str("body")
                 if (body.isEmpty()) throw ProtocolException("empty body")
                 val limit = when (kind) {
-                    Kind.DIRECT, Kind.SMS_REQUEST, Kind.SMS_AUTO_REQUEST, Kind.SMS_RESULT, Kind.INTERNET_INVITE -> (MAX_TEXT_BYTES + 256) * 4 / 3 + 4
-                    Kind.INTERNET_PACKET -> (INTERNET_MTU + 256) * 4 / 3 + 4
+                    Kind.DIRECT, Kind.SMS_REQUEST, Kind.SMS_AUTO_REQUEST, Kind.SMS_RESULT -> (MAX_TEXT_BYTES + 256) * 4 / 3 + 4
                     Kind.BROADCAST -> MAX_TEXT_BYTES
                     Kind.ANNOUNCE -> MAX_NAME_BYTES
                     Kind.SMS_AVAILABILITY -> if (body == SMS_RELAY_READY || body == SMS_RELAY_UNAVAILABLE) {

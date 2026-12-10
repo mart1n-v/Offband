@@ -192,16 +192,6 @@ class CodedLink(
         pump(conn)
     }
 
-    /** Live IP packets may be dropped under backpressure. TCP handles retransmission. */
-    internal fun sendPacket(key: String, bytes: ByteArray) = h.post {
-        val conn = conns.values.firstOrNull { it.key == key && it.up } ?: return@post
-        val frame = OutFrame(bytes.size, Chunks.split(bytes, conn.mtu, TYPE_FRAME), SystemClock.elapsedRealtime(), false, null)
-        if (conn.outbound.enqueuePacket(frame)) {
-            markData(conn)
-            pump(conn)
-        }
-    }
-
     fun close(key: String) = h.post {
         conns.values.firstOrNull { it.key == key }?.let { teardown(it, "closed", notify = false) }
     }
@@ -405,7 +395,7 @@ class CodedLink(
             val tx = service?.getCharacteristic(TX)
             val cccd = tx?.getDescriptor(CCCD)
             if (status != BluetoothGatt.GATT_SUCCESS || rx == null || tx == null || cccd == null) {
-                teardown(conn, "peer has no Offline Connect long-range service", notify = true)
+                teardown(conn, "peer has no Offband long-range service", notify = true)
                 return
             }
             conn.rx = rx

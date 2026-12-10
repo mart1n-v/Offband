@@ -3,6 +3,7 @@ package dev.offlineconnect
 import android.app.Application
 import android.content.Context
 import android.content.SharedPreferences
+import android.util.AtomicFile
 import dev.offlineconnect.data.Db
 import dev.offlineconnect.data.EventLog
 import dev.offlineconnect.data.MessageStore
@@ -15,6 +16,8 @@ import kotlinx.coroutines.flow.StateFlow
 class OfflineConnectApp : Application() {
     override fun onCreate() {
         super.onCreate()
+        // Remove the unpacked starter map left in the cache by older installs.
+        AtomicFile(cacheDir.resolve("bratislava-region-f5db58bf.map")).delete()
         Graph.init(this)
     }
 }

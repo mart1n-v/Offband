@@ -1,4 +1,4 @@
-# Offline Connect
+# Offband
 
 Offline, delay-tolerant messaging between whoever happens to be nearby, with no internet, no
 server and no sign-up. See [idea.md](idea.md) for the vision and

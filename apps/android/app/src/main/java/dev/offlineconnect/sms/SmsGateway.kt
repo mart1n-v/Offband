@@ -134,7 +134,7 @@ internal object SmsGateway {
             NotificationCompat.Builder(context, REVIEW_CHANNEL)
                 .setSmallIcon(R.drawable.ic_stat_mesh)
                 .setContentTitle("Test SMS request")
-                .setContentText("Open Offline Connect to review and send.")
+                .setContentText("Open ${context.getString(R.string.app_name)} to review and send.")
                 .setContentIntent(open)
                 .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
                 .setAutoCancel(true)

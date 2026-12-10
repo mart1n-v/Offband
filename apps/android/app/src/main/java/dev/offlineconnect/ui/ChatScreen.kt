@@ -51,12 +51,14 @@ import dev.offlineconnect.data.EventCategory
 import dev.offlineconnect.data.MessageWithReceipts
 import dev.offlineconnect.data.Origin
 import dev.offlineconnect.data.Person
+import dev.offlineconnect.data.StoredMessage
 import dev.offlineconnect.identity.Identity
 import dev.offlineconnect.mesh.MeshService
 import dev.offlineconnect.mesh.MeshStatus
 import dev.offlineconnect.proto.EVERYONE
 import dev.offlineconnect.proto.Kind
 import dev.offlineconnect.proto.MAX_TEXT_BYTES
+import dev.offlineconnect.proto.MapReport
 import dev.offlineconnect.proto.utf8Size
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -158,7 +160,7 @@ private fun threadFor(item: MessageWithReceipts): String {
 }
 
 @Composable
-private fun ConnectionStrip(status: MeshStatus, showStart: Boolean, onStart: () -> Unit) {
+internal fun ConnectionStrip(status: MeshStatus, showStart: Boolean, onStart: () -> Unit) {
     val colors = MaterialTheme.colorScheme
     val count = status.authenticatedPeers.size
     val label = when {
@@ -203,7 +205,7 @@ private fun ChatRow(
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(name, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Text(
-                if (message == null) description else if (message.origin == Origin.LOCAL) "You: ${message.plainText.orEmpty()}" else message.plainText.orEmpty(),
+                if (message == null) description else if (message.origin == Origin.LOCAL) "You: ${message.chatText()}" else message.chatText(),
                 style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant,
                 maxLines = if (public && message == null) 2 else 1, overflow = TextOverflow.Ellipsis,
             )
@@ -381,7 +383,7 @@ private fun MessageBubble(item: MessageWithReceipts, people: List<Person>) {
                 border = if (outgoing) null else BorderStroke(1.dp, colors.outlineVariant),
             ) {
                 SelectionContainer {
-                    Text(message.plainText.orEmpty(), Modifier.padding(horizontal = 13.dp, vertical = 9.dp), style = MaterialTheme.typography.bodyLarge)
+                    Text(message.chatText(), Modifier.padding(horizontal = 13.dp, vertical = 9.dp), style = MaterialTheme.typography.bodyLarge)
                 }
             }
             Row(
@@ -432,18 +434,10 @@ internal fun EmptyPanel(glyph: Glyph, title: String, body: String, action: Strin
     }
 }
 
-@Composable
-internal fun MapScreen(hasName: Boolean, onUpdates: () -> Unit) {
-    val colors = MaterialTheme.colorScheme
-    Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
-        Surface(
-            color = colors.surface, shape = RoundedCornerShape(18.dp), border = BorderStroke(1.dp, colors.outlineVariant),
-        ) {
-            EmptyPanel(
-                Glyph.Pin, "Map reports are unavailable",
-                "Share hazards, blocked roads, and requests for help in Nearby updates.",
-                if (hasName) "Open Nearby updates" else "Set display name", onUpdates,
-            )
-        }
-    }
+private fun StoredMessage.chatText(): String {
+    val text = plainText.orEmpty()
+    if (kind != Kind.BROADCAST) return text
+    val report = MapReport.decode(text) ?: return text
+    val category = report.category.label.takeIf { report.name != null }
+    return listOfNotNull(report.title, category, report.note.takeIf { it.isNotBlank() }, report.point.coordinates()).joinToString("\n")
 }

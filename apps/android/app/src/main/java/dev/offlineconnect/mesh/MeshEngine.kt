@@ -39,7 +39,6 @@ import java.security.KeyPair
 import java.time.Instant
 import java.util.Base64
 import java.util.UUID
-import java.util.concurrent.Semaphore
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 
@@ -137,9 +136,6 @@ class MeshEngine(
     private val links = HashMap<String, Link>() // link key -> link
     private val backoff = HashMap<String, Backoff>() // hinted device ID -> connect backoff
     private val sightings = HashMap<String, PeerSighting>()
-    private val internetRoutes = LiveInternetRoutes()
-    private val internetSubmissions = Semaphore(16)
-    internal var onInternetFrame: ((Frame.Data) -> Unit)? = null
     private var running = false
     private var probing = false
 
@@ -180,19 +176,6 @@ class MeshEngine(
 
     /** A new local message was committed; offer it to peers that are already linked. */
     fun onMessageQueued() = h.post { if (running) offerToAll(except = null) }
-
-    /** Bound live traffic before it reaches the engine's handler queue. */
-    internal fun sendInternet(frame: Frame.Data) {
-        if (!internetSubmissions.tryAcquire()) return
-        if (!h.post {
-            try {
-                val now = System.currentTimeMillis()
-                if (running && internetRoutes.markSeen(frame, now)) routeInternet(frame, null, now)
-            } finally {
-                internetSubmissions.release()
-            }
-        }) internetSubmissions.release()
-    }
 
     /** Publish a new name for this device without interrupting its current connections. */
     fun updateIdentity(updated: Identity) = h.post {
@@ -470,15 +453,6 @@ class MeshEngine(
     private fun onData(link: Link, f: Frame.Data) {
         val peer = link.peerId ?: return
         val now = System.currentTimeMillis()
-        if (f.kind.isInternet) {
-            if (f.senderId == selfId || !f.verify() || !internetRoutes.markSeen(f, now)) return
-            link.lastHeard = SystemClock.elapsedRealtime()
-            if (f.kind == Kind.INTERNET_PACKET) link.lastActivity = link.lastHeard
-            internetRoutes.learn(f, link.endpointId, now)
-            if (f.recipientId == selfId) onInternetFrame?.invoke(f)
-            else routeInternet(f, link.endpointId, now)
-            return
-        }
         val existing = store.get(f.messageId)
         val rejection = when {
             f.expiresAt <= now -> "expired"
@@ -511,7 +485,6 @@ class MeshEngine(
                 return
             }
             Kind.BROADCAST, Kind.ANNOUNCE, Kind.SMS_AVAILABILITY -> f.body
-            Kind.INTERNET_INVITE, Kind.INTERNET_PACKET -> return // handled on the live path above
         }
 
         val result = try {
@@ -558,17 +531,6 @@ class MeshEngine(
                 log(STORE, "relay storage full; asking $peer to retry later", peerId = peer, messageId = f.messageId)
                 sendControl(link, Control.Busy(f.messageId))
             }
-        }
-    }
-
-    private fun routeInternet(frame: Frame.Data, incoming: String?, now: Long) {
-        val peers = links.values.mapNotNull { link -> link.peerId?.let { it to link.endpointId } }.toMap()
-        val hops = internetRoutes.nextHops(frame, peers, incoming, now)
-        if (hops.isEmpty()) return
-        val bytes = FrameCodec.encode(frame)
-        for (endpoint in hops) {
-            if (frame.kind == Kind.INTERNET_PACKET) links[endpoint]?.lastActivity = SystemClock.elapsedRealtime()
-            coded.sendPacket(endpoint, bytes)
         }
     }
 

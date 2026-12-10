@@ -29,10 +29,12 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarDefaults
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.ScaffoldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -88,6 +90,7 @@ private enum class PermissionAction { GrantOnly, StartNetworking, StartDiagnosti
 private fun OfflineConnect() {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val lastMapLocation by rememberLastKnownMapLocation()
     val me by Graph.identity.identity.collectAsStateWithLifecycle()
     val engine by MeshService.engine.collectAsStateWithLifecycle()
     val statusFlow = remember(engine) { engine?.status ?: flowOf(MeshStatus()) }
@@ -148,6 +151,7 @@ private fun OfflineConnect() {
     val pendingSms = pendingSmsReview(current?.deviceId)
     val openThread = thread.takeIf { screen == Screen.Chat && current != null }
     val transmissionOpen = screen == Screen.Settings && showTransmission
+    val mapOpen = screen == Screen.Map
     val storedContact = dbState<Person?>(null, current?.deviceId to openThread) {
         if (current != null && openThread != null && openThread != EVERYONE) {
             Graph.people.get(openThread) ?: Graph.messages.replyContact(current.deviceId, openThread)
@@ -196,14 +200,15 @@ private fun OfflineConnect() {
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
+        contentWindowInsets = if (mapOpen) WindowInsets(0, 0, 0, 0) else ScaffoldDefaults.contentWindowInsets,
         topBar = {
             if (transmissionOpen) {
                 PageHeader("Transmission diagnostics", onBack = { showTransmission = false }, backDescription = "Back to settings")
-            } else if (openThread == null) {
+            } else if (openThread == null && !mapOpen) {
                 PageHeader(if (screen == Screen.Chat) "Emergency comms" else screen.title, action = if (screen == Screen.Chat && current != null) {
                     { GlyphButton(Glyph.Add, "New chat") { choosing = true } }
                 } else null)
-            } else {
+            } else if (openThread != null) {
                 val public = openThread == EVERYONE
                 PageHeader(
                     if (public) "Nearby updates" else person?.name ?: Identity.shortId(openThread),
@@ -213,20 +218,8 @@ private fun OfflineConnect() {
             }
         },
         bottomBar = {
-            if (openThread == null && !transmissionOpen) NavigationBar(
-                containerColor = MaterialTheme.colorScheme.surface,
-                tonalElevation = 0.dp,
-            ) {
-                Screen.entries.forEach { destination ->
-                    val selected = screen == destination
-                    NavigationBarItem(
-                        selected = selected,
-                        onClick = { screen = destination },
-                        icon = { LineIcon(destination.glyph, if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant) },
-                        label = { Text(destination.title) },
-                        colors = NavigationBarItemDefaults.colors(indicatorColor = MaterialTheme.colorScheme.primaryContainer),
-                    )
-                }
+            if (openThread == null && !transmissionOpen && !mapOpen) {
+                AppNavigation(screen, onSelect = { screen = it })
             }
         },
     ) { padding ->
@@ -247,9 +240,13 @@ private fun OfflineConnect() {
                         onThread = { thread = it },
                     )
                 }
-                Screen.Map -> MapScreen(hasName = current != null) {
-                    screen = Screen.Chat
-                    if (current != null) thread = EVERYONE else editingProfile = true
+                Screen.Map -> drafts.SaveableStateProvider("map:${current?.deviceId}") {
+                    MapScreen(
+                        me = current, people = people, status = status, lastKnownLocation = lastMapLocation,
+                        onProfile = { editingProfile = true },
+                        onStart = { requestPermissions(PermissionAction.StartNetworking) },
+                        navigation = { AppNavigation(screen, onSelect = { screen = it }, overMap = true) },
+                    )
                 }
                 Screen.Settings -> if (transmissionOpen) TransmissionScreen(
                     me = current, people = people, status = status, active = engine != null, missing = missing,
@@ -300,6 +297,27 @@ private fun OfflineConnect() {
                 if (approved && engine == null) requestPermissions(PermissionAction.StartNetworking)
             },
         )
+    }
+}
+
+@Composable
+private fun AppNavigation(screen: Screen, onSelect: (Screen) -> Unit, overMap: Boolean = false) {
+    val colors = MaterialTheme.colorScheme
+    NavigationBar(
+        containerColor = colors.surface,
+        tonalElevation = 0.dp,
+        windowInsets = if (overMap) WindowInsets(0, 0, 0, 0) else NavigationBarDefaults.windowInsets,
+    ) {
+        Screen.entries.forEach { destination ->
+            val selected = screen == destination
+            NavigationBarItem(
+                selected = selected,
+                onClick = { onSelect(destination) },
+                icon = { LineIcon(destination.glyph, if (selected) colors.onPrimaryContainer else colors.onSurfaceVariant) },
+                label = { Text(destination.title) },
+                colors = NavigationBarItemDefaults.colors(indicatorColor = colors.primaryContainer),
+            )
+        }
     }
 }
 

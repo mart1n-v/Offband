@@ -431,7 +431,7 @@ class Proximity(private val context: Context, private val selfId: String, privat
     }
 
     companion object {
-        /** Random 128-bit UUID identifying Offline Connect beacons. */
+        /** Random 128-bit UUID identifying Offband beacons. */
         val SERVICE: ParcelUuid = ParcelUuid(UUID.fromString("7f3c1e2a-5b4d-4c6e-9a8b-0f1e2d3c4b5a"))
         private const val WINDOW = 7
         private const val WINDOW_MS = 8_000L

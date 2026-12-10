@@ -1,12 +1,11 @@
-# Offline Connect: Android app
+# Offband Android app
 
 An **open** offline mesh for people who happen to be near each other, for example in a city during
 an outage. There is no account, no group and no enrollment. Anyone who runs the app is a peer.
 Phones find and link to each other over **Bluetooth LE Coded PHY** (Bluetooth 5 "long range",
 S8 coding), using our own transport. They carry messages hop by hop (store-and-forward), so a
-message reaches people who are never in range of the sender. The mesh uses Bluetooth only.
-Airplane mode with Bluetooth on is enough for messaging and for the client and intermediate
-phones in an internet relay.
+message reaches people who are never in range of the sender. Airplane mode with Bluetooth on
+is enough for mesh messaging.
 
 > The original [demo spec](../../demo-implementation.md) describes the closed-group prototype.
 > The current app uses open enrollment, BLE Coded PHY, and protocol version 3.
@@ -14,19 +13,13 @@ phones in an internet relay.
 ## Build
 
 ```sh
-rustup target add aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android
 ./gradlew assembleDebug testDebugUnitTest   # APK: app/build/outputs/apk/debug/app-debug.apk
-cargo test --locked --manifest-path native/gateway/Cargo.toml --target-dir build/gateway-host
 ```
 
 - AGP 9.5 with built-in Kotlin, Kotlin 2.4 and Jetpack Compose. No Google Play services are needed.
 - `compileSdk 37`, `targetSdk 36`, `minSdk 26`. Crypto uses only the platform JCA, with no extra
   libraries.
-- To assemble the APK, install stable Rust with Cargo on PATH and Android NDK
-  `27.3.13750724` in the same Android SDK that Gradle uses. Gradle builds the gateway for
-  arm64, ARMv7, x86, and x86-64.
-- JVM tests cover signatures, encryption, link authentication, and live packet routing. Rust
-  tests exercise the gateway's TCP and UDP forwarding against local sockets.
+- JVM tests cover signatures, encryption, link authentication, the frame codec, and SMS relay selection.
 
 Install the same APK on each phone. Version 3 peers require version 3 on both ends of a link.
 An APK upgrade preserves existing identities and saved messages. On first launch the app asks
@@ -70,13 +63,14 @@ not report the actual S2/S8 coding on air. The **1M** signal is the comparison b
   Private threads combine sent and received messages and show the current handoff status. Use
   **Emergency text** in the bottom-right corner to queue a one-way test SMS. The app uses your
   saved destination and display name, captures a location fix, and picks an available relay.
-- **Map.** Opens **Nearby updates** for sharing hazards while map reports are unavailable.
+- **Map.** Open at your phone's recent last-known position and use **Locate me** for a fresh fix.
+  Street maps load worldwide while online. Tap **Save nearby map** to keep the current area for
+  offline use. Use **Report hazard** or **Request help** and tap the map or use your location.
+  Search hazard types by category or keyword. Tap a report pin or list entry for details.
 - **Settings.** Edit the display name, start or stop the mesh, and manage Android permissions
   and battery settings. Expand **Diagnostics** for link status, signal testing, and **Export log**.
   Open **Transmission diagnostics** for continuous pings, timing, and range markers. Debug builds
   show **Suppress next ACK** for testing interrupted handoffs.
-- **Mesh internet.** Share a validated internet connection with one selected mesh peer, or
-  accept a gateway's invitation and start the Android VPN.
 
 ## Code map
 
@@ -92,7 +86,6 @@ not report the actual S2/S8 coding on air. The **1M** signal is the comparison b
 | Known people (replaces the roster) | [`data/People.kt`](app/src/main/java/dev/offlineconnect/data/People.kt) |
 | Beacons (discovery and RSSI) and signal diagnostics | [`mesh/Proximity.kt`](app/src/main/java/dev/offlineconnect/mesh/Proximity.kt), [`ui/SettingsScreen.kt`](app/src/main/java/dev/offlineconnect/ui/SettingsScreen.kt) |
 | Diagnostics log | [`data/EventLog.kt`](app/src/main/java/dev/offlineconnect/data/EventLog.kt) |
-| Mesh internet | [`internet/`](app/src/main/java/dev/offlineconnect/internet), [`native/gateway/`](native/gateway) |
 
 ## Identity and trust
 
@@ -115,8 +108,6 @@ not report the actual S2/S8 coding on air. The **1M** signal is the comparison b
 | `BROADCAST` | `*` | text | everyone it reaches |
 | `DIRECT` | device ID | ECIES ciphertext: an ephemeral ECDH key, HKDF-SHA-256 and AES-256-GCM, with the message header as associated data | only the recipient |
 | `ANNOUNCE` | `*` | display name | everyone. It lets people message you after it spreads. Sent at start and every 6 h |
-| `INTERNET_INVITE` | selected client | sealed live gateway session | only the client |
-| `INTERNET_PACKET` | client or gateway | sealed session ID and IPv4 packet | only the endpoint |
 
 ```json
 {"v":3,"type":"HELLO","deviceId":"e5335a01b90460b5","publicKey":"<b64>","name":"Martin","ephemeralKey":"<b64>","signature":"<b64>"}
@@ -225,6 +216,9 @@ can't link at all.
    out of range during a transfer. Once C is gone, send a private message each way between A and
    B. Verify both arrive while C remains out of range. Repeat with A and B discovering each other
    after C has left. Export the diagnostics on both remaining phones if they fail to reconnect.
+8. **Queued replies.** Send short and 1 KiB private messages in both directions across a direct
+   link after reconnecting. If a message stays queued, export a log on each phone and match the
+   message ID against the recipient's STORE entry and the sender's ACK entry.
 
 ### Test emergency SMS
 
@@ -245,29 +239,32 @@ learned through the mesh when one is unavailable directly. After choosing, it en
 request for that relay so another phone cannot also send it. A relay retries explicit
 no-service failures during the request window.
 
-### Test mesh internet
+### Test map reports
 
-1. Install 0.7.0 or newer on the client A, intermediate phone B, and gateway C. Enable automatic
-   time and start the mesh on all three. Keep Wi-Fi or mobile data on at C and turn both off on
-   A and B. Keep Bluetooth enabled.
-2. Keep A and C outside direct BLE range, with B linked to both. On C, open
-   **Settings → Mesh internet → Share this phone’s internet** and choose A by its device ID.
-3. On A, tap **Connect through** C and approve the Android VPN prompt. Load a small HTTPS page
-   from a browser. Try a fresh URL or private tab to rule out cache hits. Send a chat message
-   in each direction during the transfer and verify that both receive a handoff receipt.
-4. On C, tap **Stop sharing**. Upstream sockets close, and A's VPN disconnects when the last
-   invitation expires within 30 seconds. Repeat with B leaving range while a page is loading.
-5. To retest the queued-reply issue separately, send short and 1 KiB private messages in both
-   directions across a direct link after reconnecting. Export a log on **each** phone if a
-   message remains queued. Match the message ID against the recipient's STORE entry and
-   the sender's ACK entry.
+1. With internet available, open **Map**, allow location, and tap
+   **Locate me**. Check that the view opens to local streets. Tap **Save nearby map** and wait for
+   **Nearby map saved**. Turn Wi-Fi and mobile data off, restart the app, and verify those streets
+   still load.
+2. Link two phones over the mesh with Wi-Fi and mobile data off. On the first phone, tap
+   **Report hazard**, search for `closed road`, choose **Road blocked**, and place a pin on the map.
+   Tap **Share report**.
+3. On the other phone, open **Map** and open the received pin. Verify the category, note, and
+   coordinates. Send a **Request help** from that phone and verify it appears on the first phone.
+4. Repeat with an intermediate phone and the author outside direct range. Verify each report
+   appears once. Help requests expire after two hours and hazard reports after six.
 
-The client uses an IPv4 VPN. The gateway supports public IPv4 TCP and UDP through its validated
-Wi-Fi or mobile connection. It uses the owner's data plan and public IP address. IPv6, ping, and
-private-network access are outside the tunnel's scope. Both mesh legs must be up at the same time.
-The relay keeps live packets in bounded memory queues and gives chat and control frames priority.
-The two endpoints encrypt the packet contents on the mesh. The gateway opens the upstream sockets,
-and HTTPS still provides encryption between the browser and the website.
+A report is a signed public broadcast, so an older version 3 peer can relay it. It renders as a
+pin on peers running Offband 0.8.0 or newer. Locations are only published when you share a form.
+
+Offband reads Android's cached position every 30 seconds while the app is visible. It uses a fix
+up to 15 minutes old to center the map and update the location marker. **Locate me** is a one-shot
+location request. Periodic fixes stay on the phone and do not create or update reports.
+
+Worldwide street tiles come from [OpenFreeMap](https://openfreemap.org/). Saving requires an
+internet connection once per area and retains the tiles on the device. Saved coverage is a map
+cell around the phone, roughly 6.5 km across at latitude 48°. With no recent location,
+the Map tab opens the last saved area. On a fresh install, save your area before going offline.
+Mesh messaging and report handoffs use Bluetooth independently of map downloads.
 
 ## Measuring range
 

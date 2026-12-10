@@ -9,6 +9,8 @@ import dev.offlineconnect.proto.EVERYONE
 import dev.offlineconnect.proto.Frame
 import dev.offlineconnect.proto.Kind
 import dev.offlineconnect.proto.MAX_TEXT_BYTES
+import dev.offlineconnect.proto.MAP_REPORT_PREFIX
+import dev.offlineconnect.proto.MapReport
 import dev.offlineconnect.proto.SMS_AVAILABILITY_TTL_MS
 import dev.offlineconnect.proto.SMS_RELAY_READY
 import dev.offlineconnect.proto.SMS_RELAY_UNAVAILABLE
@@ -48,6 +50,15 @@ data class Receipt(val peerId: String, val receivedAt: Long, val via: String? = 
 
 data class MessageWithReceipts(val message: StoredMessage, val receipts: List<Receipt>)
 
+internal data class MapReportEntry(
+    val id: String,
+    val senderId: String,
+    val report: MapReport,
+    val expiresAt: Long,
+    val isLocal: Boolean,
+    val handedOff: Boolean,
+)
+
 sealed interface StoreResult {
     data class Stored(val message: StoredMessage) : StoreResult
     data class Duplicate(val message: StoredMessage) : StoreResult
@@ -73,6 +84,43 @@ class MessageStore(private val db: Db) {
         return if (recipient == null) {
             insertLocal(identity, UUID.randomUUID().toString(), Kind.BROADCAST, EVERYONE, text, plainText = text, now)
         } else queueSealed(identity, recipient, Kind.DIRECT, text, now)
+    }
+
+    internal fun queueMapReport(identity: Identity, report: MapReport, now: Long): StoredMessage {
+        val body = report.encode()
+        require(utf8Size(body) <= MAX_TEXT_BYTES)
+        return insertLocal(
+            identity, UUID.randomUUID().toString(), Kind.BROADCAST, EVERYONE, body, body, now,
+            expiresAt = now + report.category.ttlMs,
+        )
+    }
+
+    internal fun activeMapReports(selfId: String, now: Long): List<MapReportEntry> = db.readableDatabase.rawQuery(
+        """
+        SELECT m.id, m.sender_id, m.body, m.expires_at, m.origin,
+               EXISTS (SELECT 1 FROM receipts r WHERE r.message_id = m.id) AS handed_off
+        FROM messages m
+        WHERE m.kind = 'BROADCAST' AND m.expires_at > ?
+          AND ((m.origin = 'LOCAL' AND m.sender_id = ?) OR m.origin = 'REMOTE')
+          AND instr(m.body, ?) = 1
+        ORDER BY m.stored_at DESC, m.id DESC
+        LIMIT 1000
+        """.trimIndent(),
+        arrayOf(now.toString(), selfId, MAP_REPORT_PREFIX),
+    ).use { cursor ->
+        buildList {
+            while (cursor.moveToNext()) {
+                val report = MapReport.decode(cursor.getString(2)) ?: continue
+                add(MapReportEntry(
+                    id = cursor.getString(0),
+                    senderId = cursor.getString(1),
+                    report = report,
+                    expiresAt = cursor.getLong(3),
+                    isLocal = cursor.getString(4) == Origin.LOCAL.name,
+                    handedOff = cursor.getInt(5) != 0,
+                ))
+            }
+        }
     }
 
     internal fun queueAutomaticSms(identity: Identity, gateway: Person, request: SmsRequest, now: Long, expiresAt: Long) =
