@@ -52,7 +52,7 @@ class CodedLink(
 
     interface Listener {
         fun onCodedLinkUp(key: String, hint: String, incoming: Boolean, token: ByteArray)
-        fun onCodedBytes(key: String, bytes: ByteArray)
+        fun onCodedBytes(key: String, bytes: ByteArray, receivedAtMs: Long, receivedElapsedMs: Long)
         fun onCodedDataSent(key: String, messageId: String)
         fun onCodedLinkDown(key: String, reason: String)
         fun onCodedConnectFailed(hint: String, reason: String)
@@ -631,6 +631,8 @@ class CodedLink(
             return
         }
         if (!last) return
+        val receivedElapsedMs = SystemClock.elapsedRealtime()
+        val receivedAtMs = System.currentTimeMillis()
         val payload = conn.inBuf.toByteArray()
         conn.inBuf.reset()
         conn.inType = -1
@@ -639,13 +641,15 @@ class CodedLink(
             events.log(
                 EventCategory.DEBUG,
                 "long-range: received ${payload.size} B from ${conn.hint} in ${conn.inChunks} chunk(s) over " +
-                    "${SystemClock.elapsedRealtime() - conn.inStartedAt} ms",
+                    "${receivedElapsedMs - conn.inStartedAt} ms",
                 peerId = conn.hint,
             )
         }
         when (type) {
             TYPE_HANDSHAKE -> onHandshake(conn, payload)
-            TYPE_FRAME -> if (conn.up && conn.coded) listener?.onCodedBytes(conn.key, payload) else {
+            TYPE_FRAME -> if (conn.up && conn.coded) {
+                listener?.onCodedBytes(conn.key, payload, receivedAtMs, receivedElapsedMs)
+            } else {
                 teardown(conn, "frame before Coded handshake", notify = true)
             }
             else -> teardown(conn, "protocol error: unknown chunk type $type", notify = true)

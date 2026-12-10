@@ -25,6 +25,38 @@ Install the same APK on each phone. Version 3 peers require version 3 on both en
 An APK upgrade preserves existing identities and saved messages. On first launch the app asks
 for a display name.
 
+## Transmission diagnostics
+
+Install version 0.6.6 or newer on each phone in the diagnostics test. Open
+**Settings → Transmission diagnostics** to run pings on the app's mesh.
+
+1. Enable automatic date and time on both phones before going offline. Set a display name
+   and tap **Start diagnostic pings**. Grant the requested Bluetooth and
+   location permissions.
+2. The test sends an authenticated direct ping to each linked phone every second, even while
+   earlier pings are waiting for receipts. Use **Start networking only** on the other phone for
+   a single-direction test, or **Start diagnostic pings** on both. After **Stop diagnostic pings**,
+   the phone still answers incoming pings. The foreground service continues with the screen locked.
+3. Use **Signal and distance** to mark measured distances as you walk apart, including the first
+   point where neither beacon is heard. Watch the confirmed and unconfirmed counts. Walk
+   back toward the other phone to observe reconnection and transmission recovery.
+4. The app saves ping results and start/stop events automatically. Tap **Export log** next to
+   the ping button to save a text file on each phone. Match records by probe ID. Each disconnect
+   records the duration and confirmation counts for that link. Live counters restart on reconnect.
+
+The sender records UTC when it submits a probe to the BLE transport. The receiver records
+UTC after the final chunk and returns that timestamp. The confirmed record displays both
+timestamps and a round-trip time measured with the sender's monotonic clock. The one-way
+estimate includes any difference between the phones' clocks. A timestamp outside the
+send-to-receipt window is logged as a clock mismatch. An outstanding probe is marked
+unconfirmed after six seconds without a receipt, or when the link ends. A full BLE send queue
+produces a skipped-ping entry. Compare both logs to tell whether a probe reached the peer without
+a receipt returning.
+
+Probes use the same chunked GATT transport as chat. Android confirms **LE Coded** in both
+directions and exposes **S8** as the requested coding preference. Its PHY callback does
+not report the actual S2/S8 coding on air. The **1M** signal is the comparison beacon.
+
 ## Screens
 
 - **Chat.** Read and send public messages in **Nearby chat**, or tap **New chat** to pick a person.
@@ -32,7 +64,8 @@ for a display name.
 - **Map.** Reserved for emergency reports.
 - **Settings.** Edit the display name, start or stop networking, and manage Android permissions
   and battery settings. Expand **Diagnostics** for link status, signal testing, and **Export log**.
-  Debug builds show **Suppress next ACK** for testing interrupted handoffs.
+  Open **Transmission diagnostics** for continuous pings, timing, and range markers. Debug builds
+  show **Suppress next ACK** for testing interrupted handoffs.
 
 ## Code map
 

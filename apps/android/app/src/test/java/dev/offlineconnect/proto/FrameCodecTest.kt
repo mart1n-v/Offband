@@ -98,4 +98,15 @@ class FrameCodecTest {
             assertThrows(raw, ProtocolException::class.java) { FrameCodec.decode(raw.toByteArray()) }
         }
     }
+
+    @Test fun rejectsMissingOrInvalidProbeTimestamps() {
+        val frame = Frame.AuthenticatedControl(Control.Probe(id, expires), 1, ByteArray(32))
+        val json = JSONObject(String(FrameCodec.encode(frame), Charsets.UTF_8))
+        json.remove("timestampMs")
+        assertThrows(ProtocolException::class.java) { FrameCodec.decode(json.toString().toByteArray()) }
+        listOf(-1L, 1.5, "1800000000000").forEach { invalid ->
+            json.put("timestampMs", invalid)
+            assertThrows(ProtocolException::class.java) { FrameCodec.decode(json.toString().toByteArray()) }
+        }
+    }
 }

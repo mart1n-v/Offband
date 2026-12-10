@@ -1,12 +1,15 @@
 package dev.offlineconnect.data
 
 import android.content.ContentValues
+import android.database.Cursor
 import android.util.Log
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
+import java.time.Instant
+import java.time.format.DateTimeFormatterBuilder
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.update
 
-enum class EventCategory { SERVICE, RADIO, CONN, AUTH, STORE, OFFER, RETRY, ACK, RANGE, DEBUG, ERROR }
+enum class EventCategory { SERVICE, RADIO, CONN, AUTH, STORE, OFFER, RETRY, ACK, RANGE, PROBE, DEBUG, ERROR }
 
 data class Event(
     val id: Long,
@@ -17,7 +20,7 @@ data class Event(
     val messageId: String?,
 ) {
     fun format(): String = buildString {
-        append(TS.get()!!.format(Date(ts)))
+        append(TS.format(Instant.ofEpochMilli(ts)))
         append("  ").append(category.name.padEnd(7))
         append("  ").append(text)
         if (peerId != null) append("  peer=").append(peerId)
@@ -25,12 +28,14 @@ data class Event(
     }
 
     companion object {
-        private val TS = ThreadLocal.withInitial { SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US) }
+        private val TS = DateTimeFormatterBuilder().appendInstant(3).toFormatter()
     }
 }
 
 /** Timestamped diagnostics persisted in SQLite so they survive restarts and can be exported. */
 class EventLog(private val db: Db) {
+    private val counter = MutableStateFlow(0L)
+    val version: StateFlow<Long> = counter
 
     fun log(
         category: EventCategory,
@@ -49,42 +54,49 @@ class EventLog(private val db: Db) {
                 put("peer_id", peerId)
                 put("message_id", messageId)
             })
-            Changes.bump()
+            counter.update { it + 1 }
+            if (category != EventCategory.PROBE) Changes.bump()
         } catch (e: Exception) {
             Log.e(TAG, "failed to persist event", e)
         }
     }
 
-    fun recent(limit: Int = 1000): List<Event> =
-        db.readableDatabase.rawQuery(
-            "SELECT id, ts, category, text, peer_id, message_id FROM events ORDER BY id DESC LIMIT ?",
-            arrayOf(limit.toString()),
+    fun recent(limit: Int = 1000, vararg categories: EventCategory): List<Event> {
+        val filter = if (categories.isEmpty()) "" else {
+            " WHERE category IN (${categories.joinToString { "?" }})"
+        }
+        return db.readableDatabase.rawQuery(
+            "SELECT id, ts, category, text, peer_id, message_id FROM events$filter ORDER BY id DESC LIMIT ?",
+            (categories.map { it.name } + limit.toString()).toTypedArray(),
         ).use { c ->
             buildList {
-                while (c.moveToNext()) {
-                    add(
-                        Event(
-                            id = c.getLong(0),
-                            ts = c.getLong(1),
-                            category = runCatching { EventCategory.valueOf(c.getString(2)) }
-                                .getOrDefault(EventCategory.ERROR),
-                            text = c.getString(3),
-                            peerId = if (c.isNull(4)) null else c.getString(4),
-                            messageId = if (c.isNull(5)) null else c.getString(5),
-                        )
-                    )
-                }
+                while (c.moveToNext()) add(c.event())
             }
         }
-
-    fun exportText(header: String): String = buildString {
-        appendLine(header)
-        recent(Int.MAX_VALUE).asReversed().forEach { appendLine(it.format()) }
     }
+
+    fun writeTo(output: Appendable, header: String) {
+        output.appendLine(header)
+        db.readableDatabase.rawQuery(
+            "SELECT id, ts, category, text, peer_id, message_id FROM events ORDER BY id",
+            null,
+        ).use { c ->
+            while (c.moveToNext()) output.appendLine(c.event().format())
+        }
+    }
+
+    private fun Cursor.event() = Event(
+        id = getLong(0),
+        ts = getLong(1),
+        category = runCatching { EventCategory.valueOf(getString(2)) }.getOrDefault(EventCategory.ERROR),
+        text = getString(3),
+        peerId = getString(4),
+        messageId = getString(5),
+    )
 
     fun clear() {
         db.writableDatabase.delete("events", null, null)
-        Changes.bump()
+        counter.update { it + 1 }
     }
 
     companion object {

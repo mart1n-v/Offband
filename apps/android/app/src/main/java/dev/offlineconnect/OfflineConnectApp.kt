@@ -54,6 +54,13 @@ class Settings(private val prefs: SharedPreferences) {
         }
 
     private val suppressState = MutableStateFlow(prefs.getBoolean(KEY_SUPPRESS_ACK, false))
+    private val probeState = MutableStateFlow(prefs.getBoolean(KEY_SEND_PROBES, false))
+    val sendProbes: StateFlow<Boolean> = probeState
+
+    fun setSendProbes(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_SEND_PROBES, enabled).apply()
+        probeState.value = enabled
+    }
 
     /** Debug builds only: withhold the ACK for the next new text addressed here, then disconnect. */
     val suppressNextAck: StateFlow<Boolean> = suppressState
@@ -74,5 +81,6 @@ class Settings(private val prefs: SharedPreferences) {
         const val KEY_REF_1M = "range_ref_1m"
         const val KEY_ENABLED = "networking_enabled"
         const val KEY_SUPPRESS_ACK = "debug_suppress_next_ack"
+        const val KEY_SEND_PROBES = "send_transmission_probes"
     }
 }

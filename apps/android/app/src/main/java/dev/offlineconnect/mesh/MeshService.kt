@@ -87,6 +87,7 @@ class MeshService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
             Graph.settings.networkingEnabled = false
+            Graph.settings.setSendProbes(false)
             Graph.events.log(EventCategory.SERVICE, "networking stopped by user")
             shutdown()
             stopSelf()

@@ -64,6 +64,7 @@ import dev.offlineconnect.mesh.MeshService
 import dev.offlineconnect.mesh.MeshStatus
 import dev.offlineconnect.proto.EVERYONE
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -80,6 +81,8 @@ private enum class Screen(val title: String, val glyph: Glyph) {
     Chat("Chat", Glyph.Chat), Map("Map", Glyph.Map), Settings("Settings", Glyph.Settings),
 }
 
+private enum class PermissionAction { GrantOnly, StartNetworking, StartDiagnosticPings }
+
 @Composable
 private fun OfflineConnect() {
     val context = LocalContext.current
@@ -89,8 +92,9 @@ private fun OfflineConnect() {
     val status by statusFlow.collectAsStateWithLifecycle(MeshStatus())
     val people = dbState(emptyList(), me?.deviceId) { me?.let { Graph.people.all(it.deviceId) }.orEmpty() }
     var missing by remember { mutableStateOf(Permissions.missing(context)) }
-    var startAfterPermission by rememberSaveable { mutableStateOf(false) }
+    var permissionAction by rememberSaveable { mutableStateOf(PermissionAction.GrantOnly) }
     var screen by rememberSaveable { mutableStateOf(Screen.Chat) }
+    var showTransmission by rememberSaveable { mutableStateOf(false) }
     var thread by rememberSaveable { mutableStateOf<String?>(null) }
     var choosing by rememberSaveable { mutableStateOf(false) }
     var editingProfile by rememberSaveable { mutableStateOf(false) }
@@ -101,21 +105,28 @@ private fun OfflineConnect() {
         onPauseOrDispose { }
     }
 
-    val permissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
-        missing = Permissions.missing(context)
-        if (startAfterPermission) {
-            if (Permissions.missing(context, Permissions.required()).isEmpty()) MeshService.start(context)
-            else Toast.makeText(context, "Allow nearby devices and location to start networking.", Toast.LENGTH_LONG).show()
+    fun applyPermissionAction(action: PermissionAction) {
+        if (action == PermissionAction.GrantOnly) return
+        if (Permissions.missing(context, Permissions.required()).isNotEmpty()) {
+            Toast.makeText(context, "Allow nearby devices and location to start networking.", Toast.LENGTH_LONG).show()
+            return
         }
-        startAfterPermission = false
+        if (action == PermissionAction.StartDiagnosticPings) Graph.settings.setSendProbes(true)
+        if (engine == null) MeshService.start(context)
     }
 
-    fun requestPermissions(start: Boolean) {
+    val permissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        missing = Permissions.missing(context)
+        applyPermissionAction(permissionAction)
+        permissionAction = PermissionAction.GrantOnly
+    }
+
+    fun requestPermissions(action: PermissionAction = PermissionAction.GrantOnly) {
         val needed = Permissions.missing(context)
         if (needed.isEmpty()) {
-            if (start) MeshService.start(context)
+            applyPermissionAction(action)
         } else {
-            startAfterPermission = start
+            permissionAction = action
             permissionLauncher.launch(needed.toTypedArray())
         }
     }
@@ -128,16 +139,21 @@ private fun OfflineConnect() {
 
     val current = me
     val openThread = thread.takeIf { screen == Screen.Chat && current != null }
+    val transmissionOpen = screen == Screen.Settings && showTransmission
     val storedContact = dbState<Person?>(null, openThread) {
         openThread?.takeIf { it != EVERYONE }?.let(Graph.people::get)
     }
     val person = people.firstOrNull { it.id == openThread } ?: storedContact?.takeIf { it.id == openThread }
-    BackHandler(enabled = openThread != null) { thread = null }
+    BackHandler(enabled = openThread != null || transmissionOpen) {
+        if (transmissionOpen) showTransmission = false else thread = null
+    }
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         topBar = {
-            if (openThread == null) {
+            if (transmissionOpen) {
+                PageHeader("Transmission diagnostics", onBack = { showTransmission = false }, backDescription = "Back to settings")
+            } else if (openThread == null) {
                 PageHeader(screen.title, action = if (screen == Screen.Chat && current != null) {
                     {
                         TextButton(onClick = { choosing = true }) {
@@ -158,7 +174,7 @@ private fun OfflineConnect() {
             }
         },
         bottomBar = {
-            if (openThread == null) NavigationBar(
+            if (openThread == null && !transmissionOpen) NavigationBar(
                 containerColor = MaterialTheme.colorScheme.surface,
                 tonalElevation = 0.dp,
             ) {
@@ -185,16 +201,29 @@ private fun OfflineConnect() {
                     ChatList(
                         me = current, people = people, status = status,
                         onProfile = { editingProfile = true },
-                        onStart = { requestPermissions(start = true) },
+                        onStart = { requestPermissions(PermissionAction.StartNetworking) },
                         onThread = { thread = it },
                     )
                 }
                 Screen.Map -> MapScreen()
-                Screen.Settings -> SettingsScreen(
+                Screen.Settings -> if (transmissionOpen) TransmissionScreen(
                     me = current, people = people, status = status, active = engine != null, missing = missing,
                     onProfile = { editingProfile = true },
-                    onNetworking = { enabled -> if (enabled) requestPermissions(start = true) else MeshService.stop(context) },
-                    onPermissions = { requestPermissions(start = false) },
+                    onNetworking = { enabled ->
+                        if (enabled) requestPermissions(PermissionAction.StartNetworking) else MeshService.stop(context)
+                    },
+                    onDiagnosticPings = { enabled ->
+                        if (enabled && engine == null) requestPermissions(PermissionAction.StartDiagnosticPings)
+                        else Graph.settings.setSendProbes(enabled)
+                    },
+                ) else SettingsScreen(
+                    me = current, people = people, status = status, active = engine != null, missing = missing,
+                    onProfile = { editingProfile = true },
+                    onNetworking = { enabled ->
+                        if (enabled) requestPermissions(PermissionAction.StartNetworking) else MeshService.stop(context)
+                    },
+                    onPermissions = { requestPermissions() },
+                    onTransmission = { showTransmission = true },
                     onReset = {
                         MeshService.stop(context)
                         Graph.identity.reset()
@@ -221,6 +250,7 @@ private fun PageHeader(
     title: String,
     subtitle: String? = null,
     onBack: (() -> Unit)? = null,
+    backDescription: String = "Back to chats",
     action: (@Composable () -> Unit)? = null,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -232,7 +262,7 @@ private fun PageHeader(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                if (onBack != null) GlyphButton(Glyph.Back, "Back to chats", onClick = onBack)
+                if (onBack != null) GlyphButton(Glyph.Back, backDescription, onClick = onBack)
                 Column(Modifier.weight(1f)) {
                     Text(
                         title,
@@ -299,8 +329,13 @@ private fun ProfileDialog(me: Identity?, onDismiss: () -> Unit) {
 }
 
 @Composable
-internal fun <T> dbState(initial: T, key: Any? = Unit, query: () -> T): T {
-    val version by Changes.version.collectAsStateWithLifecycle()
+internal fun <T> dbState(
+    initial: T,
+    key: Any? = Unit,
+    changes: StateFlow<Long> = Changes.version,
+    query: () -> T,
+): T {
+    val version by changes.collectAsStateWithLifecycle()
     val value by produceState(initial, key, version) { value = withContext(Dispatchers.IO) { query() } }
     return value
 }

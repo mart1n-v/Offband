@@ -2,6 +2,7 @@ package dev.offlineconnect.proto
 
 import dev.offlineconnect.crypto.Crypto
 import java.security.KeyPair
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -58,5 +59,21 @@ class ControlSessionTest {
         assertTrue(b.verify(first))
         assertFalse(newB.verify(first))
         assertTrue(newB.verify(newA.protect(Control.Ping)))
+    }
+
+    @Test fun probeAndReceiptRoundTripWithAuthenticatedTimestamps() {
+        val (a, b) = sessions()
+        val sent = 1_800_000_000_000L
+        val received = sent + 125
+        val probe = FrameCodec.decode(FrameCodec.encode(a.protect(Control.Probe(messageId, sent)))) as Frame.AuthenticatedControl
+        val receipt = FrameCodec.decode(FrameCodec.encode(b.protect(Control.ProbeReceipt(messageId, received)))) as Frame.AuthenticatedControl
+
+        assertEquals(sent, (probe.control as Control.Probe).timestampMs)
+        assertEquals(received, (receipt.control as Control.ProbeReceipt).timestampMs)
+        assertFalse(b.verify(Frame.AuthenticatedControl(Control.Probe(messageId, sent + 1), probe.counter, probe.tag)))
+        assertFalse(a.verify(Frame.AuthenticatedControl(Control.ProbeReceipt(messageId, received + 1), receipt.counter, receipt.tag)))
+        assertTrue(b.verify(probe))
+        assertTrue(a.verify(receipt))
+        assertFalse(a.verify(receipt))
     }
 }
