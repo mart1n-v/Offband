@@ -23,5 +23,5 @@ cd apps/android
 ```
 
 Send `apps/android/app/build/outputs/apk/debug/app-debug.apk` to the phones any way you like and
-install it. Each person enters a name and taps **Start networking**. That's all the setup there
-is. Details are in [apps/android/README.md](apps/android/README.md).
+install it. Each person chooses a name and switches on **Offline networking** in Settings. Details
+are in [apps/android/README.md](apps/android/README.md).

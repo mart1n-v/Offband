@@ -49,22 +49,30 @@ class FrameCodecTest {
         assertArrayEquals("secret".toByteArray(), Crypto.open(bob.private, bob.public.encoded, Base64.getDecoder().decode(f.body), aad))
     }
 
-    @Test fun pingAndPongRoundTrip() {
-        assertEquals(Frame.Ping, FrameCodec.decode(FrameCodec.encode(Frame.Ping)))
-        assertEquals(Frame.Pong, FrameCodec.decode(FrameCodec.encode(Frame.Pong)))
-        assertEquals("""{"v":2,"type":"PING"}""", String(FrameCodec.encode(Frame.Ping), Charsets.UTF_8))
+    @Test fun authenticatedControlsRoundTrip() {
+        listOf(Control.Ack(id), Control.Busy(id), Control.Ping, Control.Pong).forEach { control ->
+            val frame = Frame.AuthenticatedControl(control, 1, ByteArray(32) { 2 })
+            val decoded = FrameCodec.decode(FrameCodec.encode(frame)) as Frame.AuthenticatedControl
+            assertEquals(control.type, decoded.control.type)
+            assertEquals(control.messageId, decoded.control.messageId)
+            assertEquals(1L, decoded.counter)
+            assertArrayEquals(frame.tag, decoded.tag)
+        }
     }
 
     @Test fun helloRoundTrips() {
-        val h = Frame.Hello(senderId, keys.public.encoded, "Ana", ByteArray(70) { 1 })
+        val ephemeral = Crypto.generateKeyPair().public.encoded
+        val h = Frame.Hello(senderId, keys.public.encoded, "Ana", ephemeral, ByteArray(70) { 1 })
         val d = FrameCodec.decode(FrameCodec.encode(h)) as Frame.Hello
         assertEquals("Ana", d.name)
         assertArrayEquals(keys.public.encoded, d.publicKey)
+        assertArrayEquals(ephemeral, d.ephemeralKey)
     }
 
-    @Test fun encodesVersionTwoUtf8Json() {
-        val json = JSONObject(String(FrameCodec.encode(Frame.Ack(id)), Charsets.UTF_8))
-        assertEquals(2, json.getInt("v"))
+    @Test fun encodesVersionThreeUtf8Json() {
+        val frame = Frame.AuthenticatedControl(Control.Ack(id), 1, ByteArray(32))
+        val json = JSONObject(String(FrameCodec.encode(frame), Charsets.UTF_8))
+        assertEquals(3, json.getInt("v"))
     }
 
     @Test fun rejectsBroadcastOverOneKibibyte() {
@@ -80,10 +88,12 @@ class FrameCodecTest {
     @Test fun rejectsMalformedFrames() {
         listOf(
             "not json",
-            """{"v":1,"type":"ACK","messageId":"$id"}""",
-            """{"v":2,"type":"NOPE"}""",
-            """{"v":2,"type":"ACK","messageId":"not-a-uuid"}""",
-            """{"v":2,"type":"HELLO","deviceId":"xyz","publicKey":"AA==","name":"a","signature":"AA=="}""",
+            """{"v":2,"type":"ACK","messageId":"$id"}""",
+            """{"v":3,"type":"NOPE"}""",
+            """{"v":3,"type":"ACK","messageId":"not-a-uuid"}""",
+            """{"v":3,"type":"HELLO","deviceId":"xyz","publicKey":"AA==","name":"a","signature":"AA=="}""",
+            """{"v":3,"type":"ACK","messageId":"$id"}""",
+            """{"v":3,"type":"PING","counter":1,"tag":"AA=="}""",
         ).forEach { raw ->
             assertThrows(raw, ProtocolException::class.java) { FrameCodec.decode(raw.toByteArray()) }
         }

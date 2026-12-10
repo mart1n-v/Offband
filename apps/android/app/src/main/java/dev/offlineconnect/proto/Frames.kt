@@ -5,8 +5,8 @@ import org.json.JSONException
 import org.json.JSONObject
 import java.util.Base64
 
-/** Version 2: open network. Identities are self-generated key pairs; there is no group secret. */
-const val PROTOCOL_VERSION = 2
+/** Version 3: signed session keys and authenticated control frames. */
+const val PROTOCOL_VERSION = 3
 
 /** Maximum UTF-8 size of a message text (before encryption). */
 const val MAX_TEXT_BYTES = 1024
@@ -47,8 +47,14 @@ private val unb64 = Base64.getDecoder()
 sealed interface Frame {
     val type: String
 
-    /** Proves possession of [publicKey]'s private key on this specific Nearby connection. */
-    class Hello(val deviceId: String, val publicKey: ByteArray, val name: String, val signature: ByteArray) : Frame {
+    /** Binds an ephemeral session key to this link and the device's long-term identity. */
+    class Hello(
+        val deviceId: String,
+        val publicKey: ByteArray,
+        val name: String,
+        val ephemeralKey: ByteArray,
+        val signature: ByteArray,
+    ) : Frame {
         override val type get() = "HELLO"
     }
 
@@ -79,6 +85,7 @@ sealed interface Frame {
             fun signedBytes(
                 messageId: String, kind: Kind, senderId: String, senderKey: String,
                 recipientId: String, expiresAt: Long, body: String,
+            // Existing queued DATA stays valid across upgrades to the link protocol.
             ): ByteArray = Crypto.canonical(
                 "offline-connect/v2/data", messageId, kind.name, senderId, senderKey, recipientId, expiresAt, body,
             )
@@ -89,23 +96,23 @@ sealed interface Frame {
         }
     }
 
-    data class Ack(val messageId: String) : Frame {
-        override val type get() = "ACK"
+    class AuthenticatedControl(val control: Control, val counter: Long, val tag: ByteArray) : Frame {
+        override val type get() = control.type
     }
+}
 
-    /** Liveness probe on an idle link; the peer answers with [Pong]. Carries no data. */
-    data object Ping : Frame {
-        override val type get() = "PING"
-    }
+sealed class Control(val type: String) {
+    open val messageId: String? get() = null
 
-    data object Pong : Frame {
-        override val type get() = "PONG"
-    }
+    class Ack(override val messageId: String) : Control("ACK")
+    class Busy(override val messageId: String) : Control("BUSY")
+    data object Ping : Control("PING")
+    data object Pong : Control("PONG")
 }
 
 class ProtocolException(message: String) : Exception(message)
 
-/** One UTF-8 JSON object per Nearby byte payload. */
+/** One UTF-8 JSON object per BLE protocol frame. */
 object FrameCodec {
 
     fun encode(frame: Frame): ByteArray {
@@ -117,6 +124,7 @@ object FrameCodec {
                 o.put("deviceId", frame.deviceId)
                 o.put("publicKey", b64.encodeToString(frame.publicKey))
                 o.put("name", frame.name)
+                o.put("ephemeralKey", b64.encodeToString(frame.ephemeralKey))
                 o.put("signature", b64.encodeToString(frame.signature))
             }
             is Frame.Data -> {
@@ -129,8 +137,11 @@ object FrameCodec {
                 o.put("body", frame.body)
                 o.put("signature", frame.signature)
             }
-            is Frame.Ack -> o.put("messageId", frame.messageId)
-            Frame.Ping, Frame.Pong -> Unit
+            is Frame.AuthenticatedControl -> {
+                frame.control.messageId?.let { o.put("messageId", it) }
+                o.put("counter", frame.counter)
+                o.put("tag", b64.encodeToString(frame.tag))
+            }
         }
         return o.toString().toByteArray(Charsets.UTF_8)
     }
@@ -153,7 +164,7 @@ object FrameCodec {
                 if (!isValidDeviceId(deviceId)) throw ProtocolException("invalid deviceId")
                 val name = o.str("name").trim()
                 if (name.isEmpty() || utf8Size(name) > MAX_NAME_BYTES) throw ProtocolException("invalid name")
-                Frame.Hello(deviceId, o.bytes("publicKey"), name, o.bytes("signature"))
+                Frame.Hello(deviceId, o.bytes("publicKey"), name, o.bytes("ephemeralKey"), o.bytes("signature"))
             }
             "DATA" -> {
                 val kind = try {
@@ -186,9 +197,10 @@ object FrameCodec {
                 o.bytes("signature")
                 Frame.Data(o.messageId(), kind, senderId, senderKey, recipientId, expires.toLong(), body, signature)
             }
-            "ACK" -> Frame.Ack(o.messageId())
-            "PING" -> Frame.Ping
-            "PONG" -> Frame.Pong
+            "ACK" -> o.authenticated(Control.Ack(o.messageId()))
+            "BUSY" -> o.authenticated(Control.Busy(o.messageId()))
+            "PING" -> o.authenticated(Control.Ping)
+            "PONG" -> o.authenticated(Control.Pong)
             else -> throw ProtocolException("unknown frame type $type")
         }
     }
@@ -209,5 +221,15 @@ object FrameCodec {
         val id = str("messageId")
         if (!isValidMessageId(id)) throw ProtocolException("invalid messageId")
         return id.lowercase()
+    }
+
+    private fun JSONObject.authenticated(control: Control): Frame.AuthenticatedControl {
+        val value = opt("counter")
+        if (value !is Int && value !is Long) throw ProtocolException("invalid control counter")
+        val counter = (value as Number).toLong()
+        if (counter <= 0) throw ProtocolException("invalid control counter")
+        val tag = bytes("tag")
+        if (tag.size != 32) throw ProtocolException("invalid control tag")
+        return Frame.AuthenticatedControl(control, counter, tag)
     }
 }

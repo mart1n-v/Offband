@@ -104,24 +104,27 @@ object Crypto {
     }
 
     private fun deriveKey(priv: PrivateKey, pub: PublicKey, ephemeralPublic: ByteArray, recipientPublic: ByteArray): ByteArray {
-        val shared = KeyAgreement.getInstance("ECDH").run {
-            init(priv)
-            doPhase(pub, true)
-            generateSecret()
-        }
+        val shared = agree(priv, pub)
         return hkdf(shared, salt = ephemeralPublic + recipientPublic, info = "offline-connect/v2/direct".toByteArray(), length = 32)
     }
 
+    fun agree(privateKey: PrivateKey, publicKey: PublicKey): ByteArray = KeyAgreement.getInstance("ECDH").run {
+        init(privateKey)
+        doPhase(publicKey, true)
+        generateSecret()
+    }
+
+    fun hmacSha256(key: ByteArray, data: ByteArray): ByteArray =
+        Mac.getInstance("HmacSHA256").run { init(SecretKeySpec(key, "HmacSHA256")); doFinal(data) }
+
     /** RFC 5869 HKDF-SHA-256. */
     fun hkdf(ikm: ByteArray, salt: ByteArray, info: ByteArray, length: Int): ByteArray {
-        fun hmac(key: ByteArray, data: ByteArray) =
-            Mac.getInstance("HmacSHA256").run { init(SecretKeySpec(key, "HmacSHA256")); doFinal(data) }
-        val prk = hmac(salt, ikm)
+        val prk = hmacSha256(salt, ikm)
         val out = ByteArrayOutputStream()
         var t = ByteArray(0)
         var counter = 1
         while (out.size() < length) {
-            t = hmac(prk, t + info + byteArrayOf(counter.toByte()))
+            t = hmacSha256(prk, t + info + byteArrayOf(counter.toByte()))
             out.write(t)
             counter++
         }

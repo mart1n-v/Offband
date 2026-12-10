@@ -1,5 +1,7 @@
 # Offline Connect — First Android protocol demo
 
+> This is the original closed-group plan. The [current Android implementation and phone tests](apps/android/README.md) use the open BLE Coded PHY protocol.
+
 ## Goal
 
 Prove on three physical Android phones that a text can reach its intended recipient through an intermediate phone, even when the two handoffs happen at different times. Repeat the delivery and recover from an interrupted handoff without showing duplicate messages. The phones use their built-in radios with cellular service and internet access disabled.

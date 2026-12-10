@@ -11,8 +11,8 @@ android {
         applicationId = "dev.offlineconnect.demo"
         minSdk = 26
         targetSdk = 36
-        versionCode = 11
-        versionName = "0.6.2"
+        versionCode = 13
+        versionName = "0.6.4"
     }
 
     buildTypes {

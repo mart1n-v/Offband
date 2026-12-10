@@ -93,6 +93,11 @@ class Proximity(private val context: Context, private val selfId: String, privat
     val signals: StateFlow<Map<String, Signal>> = _signals
 
     private val adapter get() = context.getSystemService(BluetoothManager::class.java)?.adapter
+    private val readyAdapter get() = try {
+        adapter?.takeIf { it.isEnabled }
+    } catch (e: SecurityException) {
+        null
+    }
 
     /** Whether this phone can send and hear Coded PHY (long range) beacons. */
     val codedSupported: Boolean
@@ -111,6 +116,7 @@ class Proximity(private val context: Context, private val selfId: String, privat
         running = true
         startAll()
         h.postDelayed(refresh, REFRESH_MS)
+        h.postDelayed(recover, RECOVER_MS)
         h.postDelayed(publishTick, 1_000)
     }
 
@@ -124,8 +130,12 @@ class Proximity(private val context: Context, private val selfId: String, privat
         }
     }
 
-    /** Bluetooth came back on, or Android may have throttled a long scan: start over. */
-    fun restart() = h.post { if (running) { stopAll(); startAll() } }
+    fun onRadioChanged(enabled: Boolean) = h.post {
+        if (!running) return@post
+        stopAll()
+        lastCodedSighting.clear()
+        if (enabled) startAll()
+    }
 
     fun resetExtremes() = h.post { extremes.clear(); publish() }
 
@@ -145,6 +155,17 @@ class Proximity(private val context: Context, private val selfId: String, privat
             stopAll()
             startAll()
             h.postDelayed(this, REFRESH_MS)
+        }
+    }
+
+    private val recover = object : Runnable {
+        override fun run() {
+            if (!running) return
+            if (readyAdapter != null) {
+                if (!advertising || (!codedSet && codedSupported)) startAdvertising()
+                if (!scanning) startScan()
+            }
+            h.postDelayed(this, RECOVER_MS)
         }
     }
 
@@ -177,7 +198,7 @@ class Proximity(private val context: Context, private val selfId: String, privat
     }
 
     private fun startAdvertising() {
-        val advertiser = adapter?.takeIf { it.isEnabled }?.bluetoothLeAdvertiser ?: return
+        val advertiser = readyAdapter?.bluetoothLeAdvertiser ?: return
         val settings = AdvertiseSettings.Builder()
             .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
             .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_HIGH)
@@ -188,13 +209,15 @@ class Proximity(private val context: Context, private val selfId: String, privat
             .setIncludeTxPowerLevel(false)
             .addServiceData(SERVICE, idBytes)
             .build()
-        try {
-            advertiser.startAdvertising(settings, data, advertiseCallback)
-            advertising = true
-        } catch (e: Exception) {
-            events.log(EventCategory.ERROR, "signal beacon could not advertise: ${e.message}")
+        if (!advertising) {
+            try {
+                advertiser.startAdvertising(settings, data, advertiseCallback)
+                advertising = true
+            } catch (e: Exception) {
+                events.log(EventCategory.ERROR, "signal beacon could not advertise: ${e.message}")
+            }
         }
-        if (codedSupported) startCodedAdvertising(advertiser, data)
+        if (codedSupported && !codedSet) startCodedAdvertising(advertiser, data)
     }
 
     /**
@@ -233,10 +256,24 @@ class Proximity(private val context: Context, private val selfId: String, privat
                 }
             }
         }
+
+        override fun onAdvertisingEnabled(set: AdvertisingSet?, enable: Boolean, status: Int) {
+            h.post {
+                if (set !== codedAdvertisingSet || status == ADVERTISE_SUCCESS) return@post
+                events.log(EventCategory.ERROR, "long-range (Coded PHY) beacon could not rearm (status $status)")
+                try {
+                    adapter?.bluetoothLeAdvertiser?.stopAdvertisingSet(this)
+                } catch (e: Exception) {
+                }
+                codedSet = false
+                codedAdvertisingSet = null
+                _codedActive.value = false
+            }
+        }
     }
 
     private fun startScan() {
-        val scanner = adapter?.takeIf { it.isEnabled }?.bluetoothLeScanner ?: return
+        val scanner = readyAdapter?.bluetoothLeScanner ?: return
         val filter = ScanFilter.Builder().setServiceData(SERVICE, ByteArray(0)).build()
         val settings = ScanSettings.Builder()
             .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY) // the beacon is the only discovery now
@@ -256,8 +293,8 @@ class Proximity(private val context: Context, private val selfId: String, privat
     private val advertiseCallback = object : AdvertiseCallback() {
         override fun onStartFailure(errorCode: Int) {
             h.post {
-                advertising = false
-                if (errorCode != ADVERTISE_FAILED_ALREADY_STARTED) {
+                advertising = errorCode == ADVERTISE_FAILED_ALREADY_STARTED
+                if (!advertising) {
                     events.log(EventCategory.ERROR, "signal beacon advertise failed (code $errorCode)")
                 }
             }
@@ -328,6 +365,7 @@ class Proximity(private val context: Context, private val selfId: String, privat
         private const val WINDOW_MS = 8_000L
         private const val FORGET_MS = 120_000L
         private const val REFRESH_MS = 10 * 60 * 1000L
+        private const val RECOVER_MS = 7_000L
         private const val SIGHTING_EVERY_MS = 2_000L
 
         /** Typical BLE RSSI at 1 m with high TX power; replaced by calibration. */

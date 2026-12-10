@@ -63,7 +63,7 @@ class Settings(private val prefs: SharedPreferences) {
         suppressState.value = armed
     }
 
-    /** RSSI measured at 1 m for the distance estimate on the Range tab. */
+    /** RSSI measured at 1 m for the distance estimate in the signal test. */
     var rangeRef1m: Int
         get() = prefs.getInt(KEY_REF_1M, dev.offlineconnect.mesh.Proximity.DEFAULT_REF_1M)
         set(value) {

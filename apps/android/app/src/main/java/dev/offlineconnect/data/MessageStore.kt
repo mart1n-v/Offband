@@ -48,6 +48,7 @@ sealed interface StoreResult {
     data class Stored(val message: StoredMessage) : StoreResult
     data class Duplicate(val message: StoredMessage) : StoreResult
     data class Conflict(val existing: StoredMessage) : StoreResult
+    data object Full : StoreResult
 }
 
 /**
@@ -99,13 +100,17 @@ class MessageStore(private val db: Db) {
     }
 
     /** Inserts a received, already verified DATA frame in one transaction. Returns after the commit. */
-    fun storeIncoming(f: Frame.Data, fromPeer: String, plainText: String?, now: Long, via: String? = null): StoreResult {
+    fun storeIncoming(
+        f: Frame.Data, fromPeer: String, selfId: String, plainText: String?, now: Long, cap: Int, via: String? = null,
+    ): StoreResult {
         val w = db.writableDatabase
         w.beginTransaction()
         try {
             val existing = get(w, f.messageId)
             val result = when {
-                existing == null -> {
+                existing != null -> if (existing.sameContentAs(f)) StoreResult.Duplicate(existing) else StoreResult.Conflict(existing)
+                f.recipientId != selfId && !hasRoom(w, f.kind, selfId, now, cap) -> StoreResult.Full
+                else -> {
                     val msg = StoredMessage(
                         f.messageId, f.kind, f.senderId, f.senderKey, f.recipientId, f.expiresAt, f.body,
                         f.signature, plainText, Origin.REMOTE, now, fromPeer, via,
@@ -113,8 +118,6 @@ class MessageStore(private val db: Db) {
                     w.insertOrThrow("messages", null, msg.toValues())
                     StoreResult.Stored(msg)
                 }
-                existing.sameContentAs(f) -> StoreResult.Duplicate(existing)
-                else -> StoreResult.Conflict(existing)
             }
             w.setTransactionSuccessful()
             return result
@@ -123,16 +126,28 @@ class MessageStore(private val db: Db) {
         }
     }
 
+    private fun hasRoom(w: SQLiteDatabase, kind: Kind, selfId: String, now: Long, cap: Int): Boolean {
+        val (bucket, args) = if (kind == Kind.BROADCAST) {
+            REMOTE_BROADCASTS to arrayOf(now.toString())
+        } else {
+            CARRIED to arrayOf(selfId, now.toString())
+        }
+        return w.rawQuery("SELECT COUNT(*) FROM messages WHERE $bucket AND expires_at > ?", args)
+            .use { it.moveToFirst() && it.getInt(0) < cap }
+    }
+
     fun get(id: String): StoredMessage? = get(db.readableDatabase, id)
 
     /**
      * Messages to offer an authenticated peer: unexpired, not addressed only to this phone (those
      * stay in the inbox), with no receipt from that peer, and not handed back to the device that
      * wrote it or the peer it came from (both already hold it). Broadcasts and announcements are
-     * addressed to everyone, so they keep spreading. Own messages go first, then the newest, so a
-     * fresh message isn't stuck behind everything this phone carries; announcements go last.
+     * addressed to everyone, so they keep spreading. Direct delivery goes first, then queued
+     * texts, then announcements. Older messages go first within each group.
      */
-    fun pendingFor(peerId: String, selfId: String, now: Long): List<StoredMessage> =
+    fun pendingFor(
+        peerId: String, selfId: String, now: Long, limit: Int, offset: Int, recipientOnly: Boolean,
+    ): List<StoredMessage> =
         db.readableDatabase.rawQuery(
             """
             SELECT * FROM messages m
@@ -141,19 +156,16 @@ class MessageStore(private val db: Db) {
               AND m.sender_id != ?
               AND (m.received_from IS NULL OR m.received_from != ?)
               AND NOT EXISTS (SELECT 1 FROM receipts r WHERE r.message_id = m.id AND r.peer_id = ?)
-            ORDER BY CASE m.kind WHEN 'ANNOUNCE' THEN 1 ELSE 0 END,
-                     CASE m.origin WHEN 'LOCAL' THEN 0 ELSE 1 END,
-                     m.stored_at DESC
-            LIMIT 200
+              AND (? = '0' OR m.recipient_id = ?)
+            ORDER BY CASE WHEN m.recipient_id = ? THEN 0 WHEN m.kind = 'ANNOUNCE' THEN 2 ELSE 1 END,
+                     m.stored_at, m.id
+            LIMIT ? OFFSET ?
             """.trimIndent(),
-            arrayOf(now.toString(), selfId, peerId, peerId, peerId),
+            arrayOf(
+                now.toString(), selfId, peerId, peerId, peerId, if (recipientOnly) "1" else "0",
+                peerId, peerId, limit.toString(), offset.toString(),
+            ),
         ).use { c -> c.messages() }
-
-    fun hasReceipt(messageId: String, peerId: String): Boolean =
-        db.readableDatabase.rawQuery(
-            "SELECT 1 FROM receipts WHERE message_id = ? AND peer_id = ?",
-            arrayOf(messageId, peerId),
-        ).use { it.moveToFirst() }
 
     fun addReceipt(messageId: String, peerId: String, now: Long, via: String? = null): ReceiptResult {
         val w = db.writableDatabase
@@ -202,22 +214,16 @@ class MessageStore(private val db: Db) {
         ).use { it.messages().firstOrNull() }
 
     /**
-     * Bounds what strangers can make this phone store. Expired messages carried for others are
-     * deleted (received inbox entries are kept), then the oldest carried ones beyond [cap].
+     * Frees expired relay storage. Keep recent public inbox entries, while preserving all
+     * unexpired messages for which this phone may already have sent a storage acknowledgement.
      */
     fun prune(selfId: String, now: Long, cap: Int): Int {
         val w = db.writableDatabase
-        val carried = "origin = 'REMOTE' AND recipient_id != ? AND kind != 'BROADCAST'"
-        var deleted = w.delete("messages", "$carried AND expires_at <= ?", arrayOf(selfId, now.toString()))
+        var deleted = w.delete("messages", "$CARRIED AND expires_at <= ?", arrayOf(selfId, now.toString()))
         deleted += w.delete(
             "messages",
-            "id IN (SELECT id FROM messages WHERE $carried ORDER BY stored_at DESC LIMIT -1 OFFSET ?)",
-            arrayOf(selfId, cap.toString()),
-        )
-        deleted += w.delete(
-            "messages",
-            "id IN (SELECT id FROM messages WHERE origin = 'REMOTE' AND kind = 'BROADCAST' ORDER BY stored_at DESC LIMIT -1 OFFSET ?)",
-            arrayOf(cap.toString()),
+            "expires_at <= ? AND id IN (SELECT id FROM messages WHERE $REMOTE_BROADCASTS ORDER BY stored_at DESC LIMIT -1 OFFSET ?)",
+            arrayOf(now.toString(), cap.toString()),
         )
         return deleted
     }
@@ -236,16 +242,32 @@ class MessageStore(private val db: Db) {
             selfId,
         )
 
-    fun carried(selfId: String): List<MessageWithReceipts> =
+    fun countCarried(selfId: String, now: Long): Int = db.readableDatabase.rawQuery(
+        "SELECT COUNT(*) FROM messages WHERE origin = 'REMOTE' AND recipient_id != ? AND kind != 'ANNOUNCE' AND expires_at > ?",
+        arrayOf(selfId, now.toString()),
+    ).use { if (it.moveToFirst()) it.getInt(0) else 0 }
+
+    /** Inbound and outbound messages in one conversation, newest first. */
+    fun conversation(selfId: String, peerId: String): List<MessageWithReceipts> = if (peerId == EVERYONE) {
         withReceipts(
-            "SELECT * FROM messages WHERE origin = 'REMOTE' AND recipient_id != ? AND kind != 'ANNOUNCE' " +
-                "ORDER BY stored_at DESC LIMIT 200",
+            "SELECT * FROM messages WHERE kind = 'BROADCAST' AND " +
+                "((origin = 'LOCAL' AND sender_id = ?1) OR (origin = 'REMOTE' AND sender_id != ?1)) " +
+                "ORDER BY stored_at DESC, id DESC LIMIT 300",
             selfId,
         )
+    } else {
+        withReceipts(
+            "SELECT * FROM messages WHERE kind = 'DIRECT' AND " +
+                "((origin = 'LOCAL' AND sender_id = ?1 AND recipient_id = ?2) OR " +
+                "(origin = 'REMOTE' AND sender_id = ?2 AND recipient_id = ?1)) " +
+                "ORDER BY stored_at DESC, id DESC LIMIT 300",
+            selfId, peerId,
+        )
+    }
 
-    private fun withReceipts(sql: String, arg: String): List<MessageWithReceipts> {
+    private fun withReceipts(sql: String, vararg args: String): List<MessageWithReceipts> {
         val r = db.readableDatabase
-        val messages = r.rawQuery(sql, arrayOf(arg)).use { it.messages() }
+        val messages = r.rawQuery(sql, args).use { it.messages() }
         return messages.map { m ->
             val receipts = r.rawQuery(
                 "SELECT peer_id, received_at, via FROM receipts WHERE message_id = ? ORDER BY received_at",
@@ -302,5 +324,10 @@ class MessageStore(private val db: Db) {
                 )
             )
         }
+    }
+
+    private companion object {
+        const val CARRIED = "origin = 'REMOTE' AND recipient_id != ? AND kind != 'BROADCAST'"
+        const val REMOTE_BROADCASTS = "origin = 'REMOTE' AND kind = 'BROADCAST'"
     }
 }

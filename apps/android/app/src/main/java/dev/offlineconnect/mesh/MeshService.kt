@@ -8,6 +8,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothManager
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -52,21 +53,26 @@ class MeshService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
     private var scope: CoroutineScope? = null
     private var radioReceiverRegistered = false
+    private var radioEnabled = false
+
+    @SuppressLint("MissingPermission") // networking starts after Bluetooth permissions are granted
+    private fun bluetoothEnabled(): Boolean = try {
+        getSystemService(BluetoothManager::class.java)?.adapter?.isEnabled == true
+    } catch (e: SecurityException) {
+        false
+    }
 
     private val radioReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             val e = engine ?: return
-            if (isInitialStickyBroadcast) return // current state replayed on register, not a change
-            when (intent.action) {
-                BluetoothAdapter.ACTION_STATE_CHANGED -> when (intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, -1)) {
-                    BluetoothAdapter.STATE_ON -> {
-                        e.onRadioChanged("Bluetooth", true)
-                        beacon?.restart()
-                        longRange?.restart()
-                    }
-                    BluetoothAdapter.STATE_OFF -> e.onRadioChanged("Bluetooth", false)
-                }
-            }
+            if (intent.action != BluetoothAdapter.ACTION_STATE_CHANGED) return
+            // Read the adapter so a broadcast alone cannot cause a radio restart.
+            val enabled = bluetoothEnabled()
+            if (enabled == radioEnabled) return
+            radioEnabled = enabled
+            e.onRadioChanged("Bluetooth", enabled)
+            longRange?.onRadioChanged(enabled)
+            beacon?.onRadioChanged(enabled)
         }
     }
 
@@ -105,28 +111,29 @@ class MeshService : Service() {
 
         if (engine == null) {
             val p = Proximity(this, identity.deviceId, Graph.events)
-            val c = if (p.codedSupported) CodedLink(this, identity.deviceId, Graph.events) else null
-            val e = MeshEngine(identity, Graph.messages, Graph.people, Graph.events, Graph.settings, c)
-            c?.listener = e.codedListener
+            val c = CodedLink(this, identity.deviceId, Graph.events)
+            val e = MeshEngine(identity, Graph.messages, Graph.people, Graph.events, Graph.settings, c) { p.codedSupported }
+            c.listener = e.codedListener
             engine = e
             current.value = e
             acquireWakeLock()
-            registerRadioReceiver()
             observeForNotification(e)
-            c?.onPeripheralConnected = { p.rearmCoded() }
+            c.onPeripheralConnected = { p.rearmCoded() }
             p.onCodedSighting = { id, device ->
-                c?.seen(id, device)
+                c.seen(id, device)
                 e.onCodedSighting(id)
             }
             longRange = c
             e.start()
-            c?.start()
+            c.start()
             beacon = p
             currentProximity.value = p
             p.start()
+            radioEnabled = bluetoothEnabled()
+            registerRadioReceiver()
             Graph.events.log(
                 EventCategory.SERVICE,
-                if (c != null) "transport: BLE Coded PHY (S8)" else "this phone has no BLE Coded PHY; it cannot link with anyone",
+                "transport: BLE Coded PHY (S8 requested)",
             )
         }
         return START_STICKY
@@ -222,7 +229,8 @@ class MeshService : Service() {
         val filter = IntentFilter().apply {
             addAction(BluetoothAdapter.ACTION_STATE_CHANGED)
         }
-        ContextCompat.registerReceiver(this, radioReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+        // Android's Bluetooth process runs under a separate UID.
+        ContextCompat.registerReceiver(this, radioReceiver, filter, ContextCompat.RECEIVER_EXPORTED)
         radioReceiverRegistered = true
     }
 

@@ -23,6 +23,8 @@ import dev.offlineconnect.data.People
 import dev.offlineconnect.data.StoreResult
 import dev.offlineconnect.data.StoredMessage
 import dev.offlineconnect.identity.Identity
+import dev.offlineconnect.proto.Control
+import dev.offlineconnect.proto.ControlSession
 import dev.offlineconnect.proto.Direction
 import dev.offlineconnect.proto.Frame
 import dev.offlineconnect.proto.FrameCodec
@@ -32,6 +34,7 @@ import dev.offlineconnect.proto.MESSAGE_TTL_MS
 import dev.offlineconnect.proto.PROTOCOL_VERSION
 import dev.offlineconnect.proto.ProtocolException
 import dev.offlineconnect.proto.isValidDeviceId
+import java.security.KeyPair
 import java.util.Base64
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -71,33 +74,41 @@ data class MeshStatus(
  * the HELLO signature verifies.
  */
 class MeshEngine(
-    private val identity: Identity,
+    private var identity: Identity,
     private val store: MessageStore,
     private val people: People,
     private val events: EventLog,
     private val settings: Settings,
-    /** The only transport; null if this phone has no LE Coded PHY. */
-    private val coded: CodedLink?,
+    private val coded: CodedLink,
+    private val codedAvailable: () -> Boolean,
 ) {
     private enum class LinkState { CONNECTED, VERIFIED }
 
-    private class Outstanding(var attempts: Int = 0, var nextRetryAt: Long = 0, val firstSentAt: Long = SystemClock.elapsedRealtime())
+    private class Outstanding(
+        val expiresAt: Long,
+        val directToPeer: Boolean,
+        var attempts: Int = 0,
+        var nextRetryAt: Long? = null,
+        var occupyingSlot: Boolean = true,
+        val firstSentAt: Long = SystemClock.elapsedRealtime(),
+    )
 
     private class Link(val endpointId: String, var hintId: String) {
         var state = LinkState.CONNECTED
         var incoming = false
         var token: ByteArray? = null
+        var ephemeralKey: KeyPair? = null
+        var controls: ControlSession? = null
         var peerId: String? = null
         var connectedAt = SystemClock.elapsedRealtime()
         var since = connectedAt
         val sent = LinkedHashMap<String, Outstanding>()
+        var carryRetryAt = 0L
         /** Last DATA/ACK sent or received; pings don't count, so idle rotation still works. */
         var lastActivity = connectedAt
         /** Last time any bytes arrived from the peer, pings included: proof the link is alive. */
         var lastHeard = connectedAt
         var lastPing = 0L
-        /** The PHY CodedLink reports. */
-        var phy: String? = null
         val label get() = peerId ?: "$hintId?"
     }
 
@@ -107,6 +118,7 @@ class MeshEngine(
     private val h = Handler(thread.looper)
     private val selfId = identity.deviceId
     private var lastHousekeeping = 0L
+    private var supportsCoded = false
 
     private val links = HashMap<String, Link>() // link key -> link
     private val backoff = HashMap<String, Backoff>() // hinted device ID -> connect backoff
@@ -121,10 +133,11 @@ class MeshEngine(
     fun start() = h.post {
         if (running) return@post
         running = true
+        supportsCoded = codedAvailable()
         val pending = store.countPending(selfId, System.currentTimeMillis())
         log(EventCategory.SERVICE, "networking started as ${identity.name} ($selfId); $pending pending message(s) reloaded from storage")
-        if (coded == null) {
-            log(ERROR, "this phone's Bluetooth has no LE Coded PHY; it cannot link with anyone")
+        if (!supportsCoded) {
+            log(RADIO, "Coded PHY unavailable; check Bluetooth state and device support")
         }
         housekeeping()
         h.postDelayed(tick, TICK_MS)
@@ -138,7 +151,7 @@ class MeshEngine(
             h.removeCallbacksAndMessages(null)
             links.values.forEach {
                 logLinkEnd(it, "networking stopped")
-                coded?.close(it.endpointId)
+                coded.close(it.endpointId)
             }
             links.clear()
             publish()
@@ -149,11 +162,20 @@ class MeshEngine(
     /** A new local message was committed; offer it to peers that are already linked. */
     fun onMessageQueued() = h.post { if (running) offerToAll(except = null) }
 
+    /** Publish a new name for this device without interrupting its current connections. */
+    fun updateIdentity(updated: Identity) = h.post {
+        if (!running || updated.deviceId != selfId || updated.name == identity.name) return@post
+        identity = updated
+        housekeeping()
+    }
+
     fun onRadioChanged(description: String, enabled: Boolean) = h.post {
         if (!running) return@post
         log(RADIO, "$description ${if (enabled) "on" else "off"}")
-        // Failures from before the radio change say nothing about reaching peers now.
-        if (enabled) backoff.clear()
+        if (enabled) supportsCoded = codedAvailable()
+        backoff.clear()
+        sightings.clear()
+        publish()
     }
 
     // ---------------------------------------------------------------- connecting
@@ -164,7 +186,6 @@ class MeshEngine(
      * cap and per-peer backoff apply.
      */
     fun onCodedSighting(hint: String) = h.post {
-        val transport = coded ?: return@post
         if (!running || hint == selfId || !isValidDeviceId(hint)) return@post
         val now = SystemClock.elapsedRealtime()
         val first = sightings[hint]?.takeIf { now - it.second < IN_RANGE_MS }?.first ?: now
@@ -173,7 +194,7 @@ class MeshEngine(
         if (links.size >= MAX_LINKS) return@post // the watchdog rotates idle links to make room
         if (now < (backoff[hint]?.nextAt ?: 0L)) return@post
         if (selfId > hint && now - first < FALLBACK_INITIATE_MS) return@post
-        transport.connect(hint)
+        coded.connect(hint)
     }
 
     val codedListener = object : CodedLink.Listener {
@@ -183,6 +204,13 @@ class MeshEngine(
 
         override fun onCodedBytes(key: String, bytes: ByteArray) {
             h.post { onBytes(key, bytes) }
+        }
+
+        override fun onCodedDataSent(key: String, messageId: String) {
+            h.post {
+                val out = links[key]?.sent?.get(messageId) ?: return@post
+                out.nextRetryAt = SystemClock.elapsedRealtime() + ACK_WAIT_MS
+            }
         }
 
         override fun onCodedLinkDown(key: String, reason: String) {
@@ -201,13 +229,6 @@ class MeshEngine(
             }
         }
 
-        override fun onCodedPhy(key: String, phy: String) {
-            h.post {
-                val link = links[key] ?: return@post
-                link.phy = phy
-                publish()
-            }
-        }
     }
 
     private fun onLinkUp(key: String, hint: String, incoming: Boolean, token: ByteArray) {
@@ -224,7 +245,7 @@ class MeshEngine(
         }
         if (reason != null) {
             log(CONN, "closing new link with $hint: $reason", peerId = hint)
-            coded?.close(key)
+            coded.close(key)
             return
         }
         val link = Link(key, hint).apply {
@@ -246,7 +267,7 @@ class MeshEngine(
     }
 
     private fun disconnect(link: Link, reason: String) {
-        coded?.close(link.endpointId)
+        coded.close(link.endpointId)
         if (links[link.endpointId] === link) links.remove(link.endpointId)
         sightings.remove(link.peerId ?: link.hintId)
         logLinkEnd(link, reason)
@@ -258,17 +279,21 @@ class MeshEngine(
         log(CONN, "link ended with ${link.label} after ${secs}s: $reason", peerId = link.peerId ?: link.hintId)
     }
 
-    /** Transport and PHY of a link; shown on links and as the "via" tail on messages. */
-    private fun mediumOf(link: Link) = "BLE long range · ${link.phy ?: "LE Coded (PHY not reported yet)"}"
+    // CodedLink only reports a connection after both directions confirm this PHY.
+    private val medium = "BLE long range · ${CodedLink.CODED_PHY_LABEL}"
 
     // ---------------------------------------------------------------- authentication
 
     private fun sendHello(link: Link) {
         val token = link.token ?: return
+        val ephemeral = Crypto.generateKeyPair()
+        link.ephemeralKey = ephemeral
         val signature = HelloAuth.sign(
-            identity.privateKey, PROTOCOL_VERSION, token, selfId, identity.name, Direction.local(link.incoming),
+            identity.privateKey, PROTOCOL_VERSION, token, selfId, identity.name, ephemeral.public.encoded,
+            Direction.local(link.incoming),
         )
-        send(link, Frame.Hello(selfId, identity.publicKey, identity.name, signature))
+        val hello = Frame.Hello(selfId, identity.publicKey, identity.name, ephemeral.public.encoded, signature)
+        coded.send(link.endpointId, FrameCodec.encode(hello))
     }
 
     private fun onHello(link: Link, hello: Frame.Hello) {
@@ -277,17 +302,24 @@ class MeshEngine(
             return
         }
         val token = link.token
-        val expectedRemote = Direction.local(link.incoming).opposite()
+        val direction = Direction.local(link.incoming)
+        val ephemeral = link.ephemeralKey
         val failure = when {
-            token == null -> "missing authentication token"
+            token == null || ephemeral == null -> "missing local handshake state"
             hello.deviceId == selfId -> "peer claims our own device ID"
-            !HelloAuth.verify(hello, PROTOCOL_VERSION, token, expectedRemote) ->
+            !HelloAuth.verify(hello, PROTOCOL_VERSION, token, direction.opposite()) ->
                 "invalid signature (key does not match ID, or wrong token or direction)"
             else -> null
         }
         if (failure != null) {
             log(AUTH, "authentication failed on link ${link.endpointId}: $failure", peerId = hello.deviceId)
             disconnect(link, "authentication failed")
+            return
+        }
+        val controls = try {
+            ControlSession.establish(requireNotNull(ephemeral), selfId, hello, requireNotNull(token), direction)
+        } catch (e: Exception) {
+            disconnect(link, "invalid peer session key")
             return
         }
         // The peer proved its identity on a new link, so it considers any old one gone.
@@ -298,7 +330,11 @@ class MeshEngine(
             log(AUTH, "authenticated ID ${hello.deviceId} differs from advertised hint ${link.hintId}", peerId = hello.deviceId)
         }
         link.peerId = hello.deviceId
+        link.controls = controls
+        link.ephemeralKey = null
+        link.token = null
         link.state = LinkState.VERIFIED
+        link.lastHeard = SystemClock.elapsedRealtime()
         backoff.remove(link.hintId)
         backoff.remove(hello.deviceId)
         people.met(hello.deviceId, hello.name, Base64.getEncoder().encodeToString(hello.publicKey), System.currentTimeMillis())
@@ -312,7 +348,6 @@ class MeshEngine(
 
     private fun onBytes(key: String, bytes: ByteArray) {
         val link = links[key] ?: return
-        link.lastHeard = SystemClock.elapsedRealtime()
         val frame = try {
             FrameCodec.decode(bytes)
         } catch (e: ProtocolException) {
@@ -330,10 +365,23 @@ class MeshEngine(
             return
         }
         when (frame) {
-            is Frame.Data -> { link.lastActivity = link.lastHeard; onData(link, frame) }
-            is Frame.Ack -> { link.lastActivity = link.lastHeard; onAck(link, frame) }
-            Frame.Ping -> send(link, Frame.Pong)
-            Frame.Pong, is Frame.Hello -> Unit
+            is Frame.Data -> onData(link, frame)
+            is Frame.AuthenticatedControl -> onControl(link, frame)
+            is Frame.Hello -> Unit
+        }
+    }
+
+    private fun onControl(link: Link, frame: Frame.AuthenticatedControl) {
+        if (link.controls?.verify(frame) != true) {
+            disconnect(link, "invalid or replayed ${frame.type}")
+            return
+        }
+        link.lastHeard = SystemClock.elapsedRealtime()
+        when (val control = frame.control) {
+            is Control.Ack -> onAck(link, control.messageId)
+            is Control.Busy -> onBusy(link, control.messageId)
+            Control.Ping -> sendControl(link, Control.Pong)
+            Control.Pong -> Unit
         }
     }
 
@@ -354,6 +402,8 @@ class MeshEngine(
             log(STORE, "rejected ${f.kind} from $peer: $rejection", peerId = peer, messageId = f.messageId)
             return
         }
+        link.lastHeard = SystemClock.elapsedRealtime()
+        link.lastActivity = link.lastHeard
 
         // Only the recipient can read a DIRECT message; broadcasts and announcements are public.
         val plain = when (f.kind) {
@@ -373,7 +423,7 @@ class MeshEngine(
         }
 
         val result = try {
-            store.storeIncoming(f, peer, plain, now, mediumOf(link))
+            store.storeIncoming(f, peer, selfId, plain, now, CARRY_CAP, medium)
         } catch (e: Exception) {
             log(ERROR, "database write failed: ${e.message}", peerId = peer, messageId = f.messageId)
             return
@@ -392,7 +442,7 @@ class MeshEngine(
                         f.kind == Kind.BROADCAST -> "stored new public broadcast from ${f.senderId} via $peer; in inbox and spreading"
                         f.kind == Kind.ANNOUNCE -> "learned ${f.body} (${f.senderId}) via $peer; spreading"
                         else -> "stored new private message ${f.senderId} -> ${f.recipientId} from $peer; carrying (encrypted)"
-                    } + " [via ${mediumOf(link)}]",
+                    } + " [via $medium]",
                     peerId = peer, messageId = f.messageId,
                 )
                 if (forMe && BuildConfig.DEBUG && settings.suppressNextAck.value) {
@@ -411,34 +461,60 @@ class MeshEngine(
             is StoreResult.Conflict -> {
                 log(STORE, "rejected DATA from $peer: contents conflict with stored message", peerId = peer, messageId = f.messageId)
             }
+            StoreResult.Full -> {
+                log(STORE, "relay storage full; asking $peer to retry later", peerId = peer, messageId = f.messageId)
+                sendControl(link, Control.Busy(f.messageId))
+            }
         }
     }
 
     private fun sendAck(link: Link, messageId: String) {
-        send(link, Frame.Ack(messageId))
-        log(ACK, "sent ACK to ${link.peerId} [via ${mediumOf(link)}]", peerId = link.peerId, messageId = messageId)
+        sendControl(link, Control.Ack(messageId))
+        log(ACK, "queued ACK to ${link.peerId} [via $medium]", peerId = link.peerId, messageId = messageId)
     }
 
-    private fun onAck(link: Link, ack: Frame.Ack) {
+    private fun onAck(link: Link, messageId: String) {
         val peer = link.peerId ?: return
         // A receipt counts only for a message we actually sent to this authenticated peer.
-        val out = link.sent.remove(ack.messageId)
+        val out = link.sent[messageId]
         if (out == null) {
-            log(ACK, "ignoring ACK for a message not sent on this link", peerId = peer, messageId = ack.messageId)
+            log(ACK, "ignoring ACK for a message not sent on this link", peerId = peer, messageId = messageId)
             return
         }
-        val msg = store.get(ack.messageId) ?: return
-        val via = mediumOf(link)
-        val result = store.addReceipt(ack.messageId, peer, System.currentTimeMillis(), via)
+        val msg = store.get(messageId)
+        if (msg == null) {
+            link.sent.remove(messageId)
+            offer(link)
+            return
+        }
+        val result = try {
+            store.addReceipt(messageId, peer, System.currentTimeMillis(), medium)
+        } catch (e: Exception) {
+            log(ERROR, "could not save receipt: ${e.message}", peerId = peer, messageId = messageId)
+            return
+        }
+        link.lastActivity = link.lastHeard
+        link.sent.remove(messageId)
         Changes.bump()
         val detail = buildString {
             append("receipt saved: $peer stored the message")
             if (peer == msg.recipientId) append(" (final recipient)")
             if (result.first && msg.senderId == selfId) append("; status Handed off")
             if (!result.inserted) append(" (receipt already recorded)")
-            append(" [via $via; ACK ${"%.1f".format(java.util.Locale.US, (SystemClock.elapsedRealtime() - out.firstSentAt) / 1000.0)} s after first send, ${out.attempts} send(s)]")
+            append(" [via $medium; ACK ${"%.1f".format(java.util.Locale.US, (SystemClock.elapsedRealtime() - out.firstSentAt) / 1000.0)} s after first send, ${out.attempts} send(s)]")
         }
-        log(ACK, detail, peerId = peer, messageId = ack.messageId)
+        log(ACK, detail, peerId = peer, messageId = messageId)
+        offer(link)
+    }
+
+    private fun onBusy(link: Link, messageId: String) {
+        val out = link.sent[messageId] ?: return
+        if (out.directToPeer) return
+        link.sent.remove(messageId)
+        link.lastActivity = link.lastHeard
+        link.carryRetryAt = link.lastHeard + CARRY_RETRY_MS
+        log(RETRY, "peer storage full; pausing relay offers to ${link.label}", peerId = link.peerId, messageId = messageId)
+        offer(link)
     }
 
     // ---------------------------------------------------------------- offering and retries
@@ -447,34 +523,47 @@ class MeshEngine(
         links.values.filter { it !== except && it.state == LinkState.VERIFIED }.forEach { offer(it) }
     }
 
-    /** Sends every eligible message that is not already awaiting an ACK on this link. */
+    /** Fill a small window. Each receipt frees a slot for the next eligible message. */
     private fun offer(link: Link) {
         val peer = link.peerId ?: return
-        val pending = store.pendingFor(peer, selfId, System.currentTimeMillis())
-        for (msg in pending) {
-            if (link.sent.containsKey(msg.id)) continue
-            sendData(link, msg)
+        var slots = SEND_WINDOW - link.sent.values.count { it.occupyingSlot }
+        if (slots == 0) return
+        val now = SystemClock.elapsedRealtime()
+        val wall = System.currentTimeMillis()
+        var offset = 0
+        while (slots > 0) {
+            val pending = store.pendingFor(peer, selfId, wall, OFFER_PAGE_SIZE, offset, link.carryRetryAt != 0L)
+            for (msg in pending) {
+                val out = link.sent[msg.id]
+                if (out != null && (out.occupyingSlot || now < (out.nextRetryAt ?: Long.MAX_VALUE))) continue
+                sendData(link, msg)
+                if (--slots == 0) return
+            }
+            if (pending.size < OFFER_PAGE_SIZE) return
+            offset += pending.size
         }
     }
 
     private fun sendData(link: Link, msg: StoredMessage) {
-        val out = link.sent.getOrPut(msg.id) { Outstanding() }
+        val out = link.sent.getOrPut(msg.id) { Outstanding(msg.expiresAt, msg.recipientId == link.peerId) }
         out.attempts++
-        out.nextRetryAt = SystemClock.elapsedRealtime() + backoffDelay(out.attempts, ACK_RETRY_BASE_MS, ACK_RETRY_MAX_MS)
-        val ahead = queuedOn(link) // approximate: the transport counts on its own thread
-        send(link, msg.toFrame())
+        out.occupyingSlot = true
+        out.nextRetryAt = null // the transport starts the ACK timer after the last chunk
+        val ahead = coded.queued(link.endpointId)
+        link.lastActivity = SystemClock.elapsedRealtime()
+        coded.send(link.endpointId, FrameCodec.encode(msg.toFrame()), msg.id)
         val route = "${msg.senderId} -> ${msg.recipientId}"
         if (out.attempts == 1) {
-            log(OFFER, "handing off message $route to ${link.peerId} [via ${mediumOf(link)}; ~$ahead frame(s) queued ahead]", peerId = link.peerId, messageId = msg.id)
+            log(OFFER, "handing off message $route to ${link.peerId} [via $medium; ~$ahead frame(s) queued ahead]", peerId = link.peerId, messageId = msg.id)
         } else {
-            log(RETRY, "resending message $route to ${link.peerId} (attempt ${out.attempts}, no ACK yet) [via ${mediumOf(link)}]", peerId = link.peerId, messageId = msg.id)
+            log(RETRY, "resending message $route to ${link.peerId} (attempt ${out.attempts}, no ACK yet) [via $medium]", peerId = link.peerId, messageId = msg.id)
         }
     }
 
-    private fun send(link: Link, frame: Frame) {
-        if (frame != Frame.Ping && frame != Frame.Pong) link.lastActivity = SystemClock.elapsedRealtime()
-        // CodedLink reports a dead link through onCodedLinkDown.
-        coded?.send(link.endpointId, FrameCodec.encode(frame)) ?: disconnect(link, "no transport")
+    private fun sendControl(link: Link, control: Control) {
+        val session = link.controls ?: return
+        if (control is Control.Ack || control is Control.Busy) link.lastActivity = SystemClock.elapsedRealtime()
+        coded.send(link.endpointId, FrameCodec.encode(session.protect(control)))
     }
 
     /** Pings idle links and drops any that stay silent, so phones relink once back in range. */
@@ -485,7 +574,7 @@ class MeshEngine(
             disconnect(link, "peer unresponsive")
         } else if (silent > PING_AFTER_MS && now - link.lastPing > PING_AFTER_MS / 2) {
             link.lastPing = now
-            send(link, Frame.Ping)
+            sendControl(link, Control.Ping)
         }
     }
 
@@ -501,6 +590,10 @@ class MeshEngine(
                         disconnect(link, "authentication timeout")
                     }
                     LinkState.VERIFIED -> {
+                        if (link.carryRetryAt != 0L && now >= link.carryRetryAt) {
+                            link.carryRetryAt = 0
+                            offer(link)
+                        }
                         retryOutstanding(link, now, wall)
                         if (links[link.endpointId] === link) checkAlive(link, now)
                     }
@@ -528,7 +621,7 @@ class MeshEngine(
         val linkedIds = links.values.flatMap { listOfNotNull(it.peerId, it.hintId) }.toSet()
         if (sightings.keys.none { it !in linkedIds }) return
         val idle = links.values
-            .filter { it.state == LinkState.VERIFIED && it.sent.isEmpty() && now - it.lastActivity > IDLE_LINK_MS }
+            .filter { it.state == LinkState.VERIFIED && it.sent.values.none { out -> out.occupyingSlot } && now - it.lastActivity > IDLE_LINK_MS }
             .minByOrNull { it.lastActivity } ?: return
         val peer = idle.peerId ?: idle.hintId
         backoff.getOrPut(peer) { Backoff() }.nextAt = now + ROTATION_COOLDOWN_MS
@@ -548,38 +641,34 @@ class MeshEngine(
         }
         val pruned = store.prune(selfId, now, CARRY_CAP)
         if (pruned > 0) {
-            log(STORE, "pruned $pruned expired or excess carried message(s)")
+            log(STORE, "pruned $pruned expired message(s)")
             Changes.bump()
         }
     }
 
-    private fun queuedOn(link: Link) = coded?.queued(link.endpointId) ?: 0
-
-    /**
-     * Resends messages whose ACK is overdue. The BLE link delivers in order or dies, so while
-     * frames are still queued on it an overdue ACK only means the link is slow: resending then
-     * would just pile duplicates onto the same slow queue. Retry once the queue has drained.
-     */
+    /** A slow receipt frees its slot while the message waits for its next retry. */
     private fun retryOutstanding(link: Link, now: Long, wall: Long) {
-        val peer = link.peerId ?: return
-        if (queuedOn(link) > 0) {
-            link.sent.values.forEach { if (it.nextRetryAt < now + ACK_RETRY_BASE_MS) it.nextRetryAt = now + ACK_RETRY_BASE_MS }
-            return
-        }
         val iterator = link.sent.entries.iterator()
-        val due = mutableListOf<StoredMessage>()
+        var needsOffer = false
         while (iterator.hasNext()) {
             val (id, out) = iterator.next()
-            if (now < out.nextRetryAt) continue
-            val msg = store.get(id)
-            if (msg == null || msg.isExpired(wall) || store.hasReceipt(id, peer)) {
+            if (out.expiresAt <= wall) {
                 iterator.remove()
-                if (msg != null && msg.isExpired(wall)) log(RETRY, "stopped retrying: message expired", peerId = peer, messageId = id)
+                needsOffer = true
+                log(RETRY, "stopped retrying: message expired", peerId = link.peerId, messageId = id)
                 continue
             }
-            due += msg
+            val retryAt = out.nextRetryAt ?: continue
+            if (now < retryAt) continue
+            if (out.occupyingSlot) {
+                out.occupyingSlot = false
+                out.nextRetryAt = now + backoffDelay(out.attempts, ACK_RETRY_BASE_MS, ACK_RETRY_MAX_MS)
+                needsOffer = true
+            } else if (link.carryRetryAt == 0L || out.directToPeer) {
+                needsOffer = true
+            }
         }
-        due.forEach { sendData(link, it) }
+        if (needsOffer) offer(link)
     }
 
     // ---------------------------------------------------------------- helpers
@@ -587,10 +676,10 @@ class MeshEngine(
     private fun publish() {
         _status.value = MeshStatus(
             running = running,
-            codedAvailable = coded != null,
+            codedAvailable = supportsCoded,
             inRange = sightings.keys.toSet(),
             links = links.values.map {
-                PeerLinkInfo(it.endpointId, it.hintId, it.peerId, it.state.name, it.since, it.sent.size, mediumOf(it))
+                PeerLinkInfo(it.endpointId, it.hintId, it.peerId, it.state.name, it.since, it.sent.values.count { out -> out.occupyingSlot }, medium)
             }.sortedBy { it.hintId },
         )
     }
@@ -607,8 +696,12 @@ class MeshEngine(
         private const val IN_RANGE_MS = 30_000L
         private const val CONNECT_RETRY_BASE_MS = 2_000L
         private const val CONNECT_RETRY_MAX_MS = 20_000L
-        private const val ACK_RETRY_BASE_MS = 5_000L
+        private const val ACK_WAIT_MS = 5_000L
+        private const val ACK_RETRY_BASE_MS = 2_000L
         private const val ACK_RETRY_MAX_MS = 60_000L
+        private const val CARRY_RETRY_MS = 30_000L
+        private const val SEND_WINDOW = 4
+        private const val OFFER_PAGE_SIZE = 32
         private const val CLOCK_SKEW_MS = 60 * 60 * 1000L
         private const val MAX_LINKS = 4
         private const val IDLE_LINK_MS = 30_000L
