@@ -58,8 +58,8 @@ class CodedLink(
         fun onCodedConnectFailed(hint: String, reason: String)
     }
 
-    /** Called when a central connects to us, so the Coded advertising set can be re-enabled. */
-    @Volatile var onPeripheralConnected: (() -> Unit)? = null
+    /** A link change may have stopped the connectable Coded advertising set. */
+    @Volatile var onDiscoveryRefresh: ((refreshScan: Boolean) -> Unit)? = null
 
     private inner class Conn(val key: String, val device: BluetoothDevice, val central: Boolean) {
         var gatt: BluetoothGatt? = null
@@ -67,6 +67,7 @@ class CodedLink(
         var mtu = 23
         var hint: String? = null
         val nonce = ByteArray(16).also { random.nextBytes(it) }
+        var connected = !central
         var ready = false
         var up = false
         var coded = false
@@ -83,6 +84,7 @@ class CodedLink(
         var lastDataAt = 0L
         /** When the stack first refused the chunk at the head of the queue (0 = not refused). */
         var refusedSince = 0L
+        var retryScheduled = false
         val inBuf = ByteArrayOutputStream()
         var inType = -1
         var phy: String? = null
@@ -97,6 +99,7 @@ class CodedLink(
     }
 
     private val random = SecureRandom()
+    private val notifications = PeripheralNotifications()
     private val queuedFrames = ConcurrentHashMap<String, Int>() // link key -> frames not fully sent
     private val thread = HandlerThread("coded-link").apply { start() }
     private val h = Handler(thread.looper)
@@ -106,9 +109,13 @@ class CodedLink(
     private var serverGeneration = 0L
     private var nextServerAttempt = 0L
     private var nextLinkId = 0L
-    private val sightings = HashMap<String, BluetoothDevice>() // device ID hint -> last Coded sighting
+    private data class SightedDevice(val device: BluetoothDevice, val seenAt: Long)
+
+    private val sightings = HashMap<String, SightedDevice>()
     private val conns = HashMap<String, Conn>() // link key -> connection
     private var running = false
+    private var drainPosted = false
+    private var serverRecoveryPending = false
 
     fun start() = h.post {
         if (running) return@post
@@ -121,6 +128,7 @@ class CodedLink(
         h.post {
             running = false
             h.removeCallbacksAndMessages(null)
+            notifications.clear()
             conns.values.toList().forEach { teardown(it, "networking stopped", notify = false) }
             closeServer()
             thread.quitSafely()
@@ -129,6 +137,9 @@ class CodedLink(
 
     fun onRadioChanged(enabled: Boolean) = h.post {
         if (!running) return@post
+        h.removeCallbacks(recoverServer)
+        serverRecoveryPending = false
+        notifications.clear()
         conns.values.toList().forEach { teardown(it, "Bluetooth restarted", notify = true) }
         sightings.clear()
         closeServer()
@@ -137,16 +148,22 @@ class CodedLink(
     }
 
     /** A Coded PHY beacon from [hint] was heard; remember where to connect. */
-    fun seen(hint: String, device: BluetoothDevice) = h.post { sightings[hint] = device }
+    fun seen(hint: String, device: BluetoothDevice, seenAt: Long) = h.post {
+        if (running && seenAt >= (sightings[hint]?.seenAt ?: 0L)) sightings[hint] = SightedDevice(device, seenAt)
+    }
 
-    /** Opens a long-range link to [hint] if one isn't already up or being set up. */
-    fun connect(hint: String) = h.post {
-        if (!running) return@post
-        if (conns.values.any { it.hint == hint }) return@post
-        if (conns.values.any { it.central && !it.up }) return@post // one connection attempt at a time
-        val device = sightings[hint] ?: return@post
+    /** Start one outgoing attempt, skipping candidates that have already connected or gone quiet. */
+    fun connect(candidates: List<String>) = h.post {
+        if (!running || conns.values.any { it.central && !it.up }) return@post
+        val now = SystemClock.elapsedRealtime()
+        val (hint, device) = candidates.firstNotNullOfOrNull { hint ->
+            val sighting = sightings[hint] ?: return@firstNotNullOfOrNull null
+            if (now - sighting.seenAt > FRESH_BEACON_MS || conns.containsKey(sighting.device.address) ||
+                conns.values.any { it.hint == hint }
+            ) return@firstNotNullOfOrNull null
+            hint to sighting.device
+        } ?: return@post
         val address = device.address
-        if (conns.containsKey(address)) return@post
         val conn = Conn(KEY_PREFIX + address + ":" + ++nextLinkId, device, central = true).also { it.hint = hint }
         conns[address] = conn
         events.log(EventCategory.CONN, "long-range: connecting to $hint over BLE Coded PHY", peerId = hint)
@@ -159,7 +176,9 @@ class CodedLink(
         } catch (e: Exception) {
             teardown(conn, "connect failed: ${e.message}", notify = true)
         }
-        watchHandshake(conn)
+        h.postDelayed({
+            if (conns[address] === conn && !conn.connected) teardown(conn, "GATT connection timed out", notify = true)
+        }, CONNECT_TIMEOUT_MS)
     }
 
     /** Queues one protocol frame. A link that is gone reports itself down instead. */
@@ -259,7 +278,7 @@ class CodedLink(
                     if (!running || existing != null) return@post
                     val conn = Conn(KEY_PREFIX + address + ":" + ++nextLinkId, device, central = false)
                     conns[address] = conn
-                    onPeripheralConnected?.invoke()
+                    onDiscoveryRefresh?.invoke(false)
                     watchHandshake(conn)
                 } else if (newState == BluetoothProfile.STATE_DISCONNECTED && existing != null) {
                     teardown(existing, "remote disconnected or out of range (status $status)", notify = true)
@@ -319,7 +338,9 @@ class CodedLink(
             h.post {
                 if (generation != serverGeneration) return@post
                 val conn = conns[device.address]?.takeIf { !it.central } ?: return@post
+                if (!notifications.complete(conn.key)) return@post
                 if (status != BluetoothGatt.GATT_SUCCESS) teardown(conn, "notification failed (status $status)", notify = true) else chunkDone(conn)
+                scheduleNotifications()
             }
         }
     }
@@ -343,7 +364,12 @@ class CodedLink(
                 return
             }
             if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
-                if (!gatt.requestMtu(MTU)) gatt.discoverServices()
+                if (conn.connected) return
+                conn.connected = true
+                watchHandshake(conn)
+                if (!gatt.requestMtu(MTU) && !gatt.discoverServices()) {
+                    teardown(conn, "service discovery could not start", notify = true)
+                }
             } else {
                 teardown(conn, if (conn.up) "remote disconnected or out of range (status $status)" else "connection failed (status $status)", notify = true)
             }
@@ -475,9 +501,34 @@ class CodedLink(
         if (fast) conn.lastDataAt = SystemClock.elapsedRealtime()
     }
 
-    /** Sends the next queued chunk; GATT allows only one outstanding operation per link. */
+    /** Client writes are per link. All server notifications share one callback stream. */
     private fun pump(conn: Conn) {
-        if (conns[conn.device.address] !== conn || !conn.ready || !conn.coded || conn.busySince != 0L) return
+        if (conns[conn.device.address] !== conn || !conn.ready || !conn.coded || conn.busySince != 0L || conn.retryScheduled) return
+        if (conn.sending == null && conn.controls.isEmpty() && conn.data.isEmpty()) return
+        if (conn.central) sendNextChunk(conn) else {
+            notifications.enqueue(conn.key)
+            scheduleNotifications()
+        }
+    }
+
+    private fun scheduleNotifications() {
+        if (!running || drainPosted || serverRecoveryPending) return
+        drainPosted = true
+        h.post(drainNotifications)
+    }
+
+    private val drainNotifications = Runnable {
+        drainPosted = false
+        while (running && !serverRecoveryPending) {
+            val key = notifications.takeNext() ?: break
+            val conn = conns.values.firstOrNull { it.key == key }
+            if (conn != null && conn.ready && conn.coded) sendNextChunk(conn)
+            if (conn != null && conn.busySince != 0L) break
+            notifications.release(key)
+        }
+    }
+
+    private fun sendNextChunk(conn: Conn) {
         val frame = conn.sending ?: (conn.controls.removeFirstOrNull() ?: conn.data.removeFirstOrNull()) ?: return
         conn.sending = frame
         val chunk = frame.chunks[frame.doneChunks]
@@ -502,7 +553,11 @@ class CodedLink(
                     events.log(EventCategory.ERROR, "long-range: Bluetooth stack refused to send to ${conn.hint} for ${OP_TIMEOUT_MS / 1000}s", peerId = conn.hint)
                     teardown(conn, "send stalled", notify = true)
                 } else {
-                    h.postDelayed({ pump(conn) }, RETRY_PUMP_MS) // the stack is busy; try again shortly
+                    conn.retryScheduled = true
+                    h.postDelayed({
+                        conn.retryScheduled = false
+                        pump(conn)
+                    }, RETRY_PUMP_MS)
                 }
             }
             else -> {
@@ -674,6 +729,10 @@ class CodedLink(
         if (conns[conn.device.address] !== conn) return
         conns.remove(conn.device.address)
         queuedFrames.remove(conn.key)
+        if (notifications.disconnect(conn.key, SystemClock.elapsedRealtime()) && !serverRecoveryPending) {
+            serverRecoveryPending = true
+            h.post(recoverServer)
+        }
         try {
             if (conn.central) {
                 conn.gatt?.disconnect()
@@ -685,6 +744,8 @@ class CodedLink(
             }
         } catch (e: Exception) {
         }
+        scheduleNotifications()
+        if (running && (conn.up || !conn.central)) onDiscoveryRefresh?.invoke(true)
         if (!notify) return
         when {
             conn.up -> listener?.onCodedLinkDown(conn.key, reason)
@@ -692,11 +753,24 @@ class CodedLink(
         }
     }
 
+    /** Android shares congestion state across links on one GATT server registration. */
+    private val recoverServer = Runnable {
+        if (!running) return@Runnable
+        events.log(EventCategory.CONN, "long-range: restarting the GATT server after repeated notification stalls")
+        notifications.clear()
+        conns.values.filter { !it.central }.forEach { teardown(it, "GATT server recovery", notify = true) }
+        closeServer()
+        openServer()
+        serverRecoveryPending = false
+        onDiscoveryRefresh?.invoke(true)
+    }
+
     /** Drops links whose GATT operation never completed. */
     private val watchdog = object : Runnable {
         override fun run() {
             if (!running) return
             val now = SystemClock.elapsedRealtime()
+            sightings.entries.removeAll { now - it.value.seenAt > FRESH_BEACON_MS }
             if (server == null && now >= nextServerAttempt) openServer()
             conns.values.filter { it.busySince != 0L && now - it.busySince > OP_TIMEOUT_MS }.forEach {
                 teardown(it, "GATT operation stalled", notify = true)
@@ -729,8 +803,9 @@ class CodedLink(
         private const val TYPE_HANDSHAKE = 1
         private const val TYPE_FRAME = 2
         private const val MTU = 517
-        private const val HANDSHAKE_TIMEOUT_MS = 20_000L
-        private const val OP_TIMEOUT_MS = 8_000L
+        private const val CONNECT_TIMEOUT_MS = 8_000L
+        private const val HANDSHAKE_TIMEOUT_MS = 12_000L
+        private const val OP_TIMEOUT_MS = 6_000L
         private const val SERVER_RETRY_MS = 5_000L
         private const val RETRY_PUMP_MS = 50L
         /** Frames at least this big are messages (DATA); pings, pongs and ACKs are smaller. */

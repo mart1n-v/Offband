@@ -122,7 +122,7 @@ class MeshEngine(
 
     private val links = HashMap<String, Link>() // link key -> link
     private val backoff = HashMap<String, Backoff>() // hinted device ID -> connect backoff
-    private val sightings = HashMap<String, Pair<Long, Long>>() // hint -> (first, last) beacon sighting
+    private val sightings = HashMap<String, PeerSighting>()
     private var running = false
 
     private val _status = MutableStateFlow(MeshStatus())
@@ -180,21 +180,12 @@ class MeshEngine(
 
     // ---------------------------------------------------------------- connecting
 
-    /**
-     * A phone's Coded PHY beacon was heard. One link per peer; the lower ID initiates (the higher
-     * one only after [FALLBACK_INITIATE_MS], in case the beacon is heard one way only); the link
-     * cap and per-peer backoff apply.
-     */
-    fun onCodedSighting(hint: String) = h.post {
+    fun onCodedSighting(hint: String, rssi: Int, seenAt: Long) = h.post {
         if (!running || hint == selfId || !isValidDeviceId(hint)) return@post
-        val now = SystemClock.elapsedRealtime()
-        val first = sightings[hint]?.takeIf { now - it.second < IN_RANGE_MS }?.first ?: now
-        sightings[hint] = first to now
-        if (links.values.any { it.peerId == hint || it.hintId == hint }) return@post
-        if (links.size >= MAX_LINKS) return@post // the watchdog rotates idle links to make room
-        if (now < (backoff[hint]?.nextAt ?: 0L)) return@post
-        if (selfId > hint && now - first < FALLBACK_INITIATE_MS) return@post
-        coded.connect(hint)
+        val previous = sightings[hint]
+        if (previous != null && seenAt <= previous.lastAt) return@post
+        val first = previous?.takeIf { seenAt - it.lastAt <= FRESH_BEACON_MS }?.firstAt ?: seenAt
+        sightings[hint] = PeerSighting(first, seenAt, rssi)
     }
 
     val codedListener = object : CodedLink.Listener {
@@ -216,7 +207,7 @@ class MeshEngine(
         override fun onCodedLinkDown(key: String, reason: String) {
             h.post {
                 val link = links.remove(key) ?: return@post
-                sightings.remove(link.peerId ?: link.hintId) // re-arm the tie-breaker window
+                recordConnectFailure(link.peerId ?: link.hintId)
                 logLinkEnd(link, reason)
                 publish()
             }
@@ -571,6 +562,7 @@ class MeshEngine(
         val silent = now - link.lastHeard
         if (silent > LINK_DEAD_MS) {
             log(CONN, "no response from ${link.label} for ${silent / 1000}s; link presumed dead", peerId = link.peerId)
+            recordConnectFailure(link.peerId ?: link.hintId)
             disconnect(link, "peer unresponsive")
         } else if (silent > PING_AFTER_MS && now - link.lastPing > PING_AFTER_MS / 2) {
             link.lastPing = now
@@ -587,6 +579,7 @@ class MeshEngine(
                 when (link.state) {
                     LinkState.CONNECTED -> if (now - link.connectedAt > HELLO_TIMEOUT_MS) {
                         log(AUTH, "no valid HELLO within ${HELLO_TIMEOUT_MS / 1000}s", peerId = link.hintId)
+                        recordConnectFailure(link.hintId)
                         disconnect(link, "authentication timeout")
                     }
                     LinkState.VERIFIED -> {
@@ -606,8 +599,14 @@ class MeshEngine(
     }
 
     private fun watchdog(now: Long) {
-        sightings.entries.removeAll { now - it.value.second > IN_RANGE_MS }
+        sightings.entries.removeAll { now - it.value.lastAt > IN_RANGE_MS }
         if (links.values.none { it.state != LinkState.VERIFIED }) rotateIdleLink(now) // let handshakes finish first
+        if (links.size < MAX_LINKS) {
+            val linked = links.values.flatMap { listOfNotNull(it.hintId, it.peerId) }.toSet()
+            val backedOff = backoff.filterValues { now < it.nextAt }.keys
+            val candidates = reconnectCandidates(selfId, now, sightings, linked, backedOff)
+            if (candidates.isNotEmpty()) coded.connect(candidates)
+        }
         if (now - lastHousekeeping > HOUSEKEEPING_MS) housekeeping()
     }
 
@@ -619,7 +618,7 @@ class MeshEngine(
     private fun rotateIdleLink(now: Long) {
         if (links.size < MAX_LINKS) return
         val linkedIds = links.values.flatMap { listOfNotNull(it.peerId, it.hintId) }.toSet()
-        if (sightings.keys.none { it !in linkedIds }) return
+        if (sightings.none { (id, sighting) -> id !in linkedIds && now - sighting.lastAt <= FRESH_BEACON_MS }) return
         val idle = links.values
             .filter { it.state == LinkState.VERIFIED && it.sent.values.none { out -> out.occupyingSlot } && now - it.lastActivity > IDLE_LINK_MS }
             .minByOrNull { it.lastActivity } ?: return
@@ -690,9 +689,8 @@ class MeshEngine(
     companion object {
         private const val TICK_MS = 1_000L
         private const val HELLO_TIMEOUT_MS = 15_000L
-        private const val PING_AFTER_MS = 8_000L
-        private const val LINK_DEAD_MS = 25_000L
-        private const val FALLBACK_INITIATE_MS = 10_000L
+        private const val PING_AFTER_MS = 5_000L
+        private const val LINK_DEAD_MS = 15_000L
         private const val IN_RANGE_MS = 30_000L
         private const val CONNECT_RETRY_BASE_MS = 2_000L
         private const val CONNECT_RETRY_MAX_MS = 20_000L

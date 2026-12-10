@@ -23,6 +23,7 @@ import dev.offlineconnect.data.EventLog
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import java.util.UUID
+import java.util.concurrent.TimeUnit
 import kotlin.math.pow
 
 /** Recent readings received over one PHY. */
@@ -78,15 +79,17 @@ class Proximity(private val context: Context, private val selfId: String, privat
     private val h = Handler(thread.looper)
     private val samples = HashMap<String, ArrayDeque<Pair<Long, Int>>>()
     private val perPhy = HashMap<Pair<String, Boolean>, ArrayDeque<Pair<Long, Int>>>() // (id, coded)
-    private var codedSet = false
+    private var codedCallback: AdvertisingSetCallback? = null
     private var codedAdvertisingSet: AdvertisingSet? = null
+    private var codedRequestAt = 0L
     private val lastCodedSighting = HashMap<String, Long>()
 
     /** Called (on the proximity thread) for every phone heard on Coded PHY, at most every 2 s each. */
-    @Volatile var onCodedSighting: ((String, BluetoothDevice) -> Unit)? = null
+    @Volatile var onCodedSighting: ((String, BluetoothDevice, Int, Long) -> Unit)? = null
     private val extremes = HashMap<String, Pair<Int, Int>>()
     private var running = false
     private var scanning = false
+    private var scanStartedAt = 0L
     private var advertising = false
 
     private val _signals = MutableStateFlow<Map<String, Signal>>(emptyMap())
@@ -139,14 +142,53 @@ class Proximity(private val context: Context, private val selfId: String, privat
 
     fun resetExtremes() = h.post { extremes.clear(); publish() }
 
-    /** A central connected through the Coded set, which stops a connectable set; turn it back on. */
-    fun rearmCoded() {
-        h.postDelayed({
-            try {
-                codedAdvertisingSet?.enableAdvertising(true, 0, 0)
-            } catch (e: Exception) {
+    /** A stack link event can silently stop a connectable advertising set. */
+    fun rearmCoded(refreshScan: Boolean) = h.post {
+        if (!running || readyAdapter == null || !codedSupported) return@post
+        _codedActive.value = false
+        h.removeCallbacks(ensureCoded)
+        h.postDelayed(ensureCoded, REARM_DELAY_MS)
+        if (refreshScan) {
+            val delay = (scanStartedAt + RECOVER_MS - SystemClock.elapsedRealtime()).coerceAtLeast(REARM_DELAY_MS)
+            h.removeCallbacks(ensureScan)
+            h.postDelayed(ensureScan, delay)
+        }
+    }
+
+    private val ensureScan = object : Runnable {
+        override fun run() {
+            if (!running || readyAdapter == null) return
+            val delay = scanStartedAt + RECOVER_MS - SystemClock.elapsedRealtime()
+            if (delay > 0) {
+                h.postDelayed(this, delay)
+                return
             }
-        }, 300)
+            stopScan()
+            startScan()
+        }
+    }
+
+    private val ensureCoded = Runnable {
+        if (!running || readyAdapter == null || !codedSupported || _codedActive.value) return@Runnable
+        val now = SystemClock.elapsedRealtime()
+        if (codedRequestAt != 0L && now - codedRequestAt < RECOVER_MS) return@Runnable
+        if (codedRequestAt != 0L) {
+            events.log(EventCategory.RADIO, "long-range: restarting Coded beacon after an advertising callback timed out")
+            stopCoded()
+        }
+        val set = codedAdvertisingSet
+        if (set == null) {
+            startAdvertising()
+        } else {
+            try {
+                codedRequestAt = now
+                set.enableAdvertising(true, 0, 0)
+            } catch (e: Exception) {
+                events.log(EventCategory.ERROR, "long-range: could not rearm the Coded beacon: ${e.message}")
+                stopCoded()
+                startAdvertising()
+            }
+        }
     }
 
     private val refresh = object : Runnable {
@@ -162,7 +204,8 @@ class Proximity(private val context: Context, private val selfId: String, privat
         override fun run() {
             if (!running) return
             if (readyAdapter != null) {
-                if (!advertising || (!codedSet && codedSupported)) startAdvertising()
+                if (!advertising) startAdvertising()
+                ensureCoded.run()
                 if (!scanning) startScan()
             }
             h.postDelayed(this, RECOVER_MS)
@@ -182,19 +225,38 @@ class Proximity(private val context: Context, private val selfId: String, privat
     }
 
     private fun stopAll() {
-        val a = adapter ?: return
+        stopCoded()
+        stopScan()
         try {
-            if (advertising) a.bluetoothLeAdvertiser?.stopAdvertising(advertiseCallback)
-            if (codedSet) a.bluetoothLeAdvertiser?.stopAdvertisingSet(codedCallback)
-            if (scanning) a.bluetoothLeScanner?.stopScan(scanCallback)
+            if (advertising) adapter?.bluetoothLeAdvertiser?.stopAdvertising(advertiseCallback)
         } catch (e: Exception) {
             // Adapter turned off or permission revoked: nothing left to stop.
         }
         advertising = false
-        codedSet = false
-        codedAdvertisingSet = null
-        _codedActive.value = false
+    }
+
+    private fun stopScan() {
+        h.removeCallbacks(ensureScan)
+        try {
+            if (scanning) adapter?.bluetoothLeScanner?.stopScan(scanCallback)
+        } catch (_: Exception) {
+            // The adapter may already be turning off.
+        }
         scanning = false
+    }
+
+    private fun stopCoded() {
+        val callback = codedCallback
+        codedCallback = null
+        codedAdvertisingSet = null
+        codedRequestAt = 0L
+        _codedActive.value = false
+        h.removeCallbacks(ensureCoded)
+        try {
+            if (callback != null) adapter?.bluetoothLeAdvertiser?.stopAdvertisingSet(callback)
+        } catch (_: Exception) {
+            // The adapter may already be turning off.
+        }
     }
 
     private fun startAdvertising() {
@@ -217,7 +279,7 @@ class Proximity(private val context: Context, private val selfId: String, privat
                 events.log(EventCategory.ERROR, "signal beacon could not advertise: ${e.message}")
             }
         }
-        if (codedSupported && !codedSet) startCodedAdvertising(advertiser, data)
+        if (codedSupported && codedCallback == null) startCodedAdvertising(advertiser, data)
     }
 
     /**
@@ -234,24 +296,28 @@ class Proximity(private val context: Context, private val selfId: String, privat
             .setInterval(AdvertisingSetParameters.INTERVAL_LOW)
             .setTxPowerLevel(AdvertisingSetParameters.TX_POWER_HIGH)
             .build()
+        val callback = newCodedCallback()
+        codedCallback = callback
+        codedRequestAt = SystemClock.elapsedRealtime()
         try {
-            advertiser.startAdvertisingSet(params, data, null, null, null, codedCallback)
-            codedSet = true
+            advertiser.startAdvertisingSet(params, data, null, null, null, callback)
         } catch (e: Exception) {
             events.log(EventCategory.ERROR, "long-range (Coded PHY) beacon could not start: ${e.message}")
+            stopCoded()
         }
     }
 
-    private val codedCallback = object : AdvertisingSetCallback() {
+    private fun newCodedCallback() = object : AdvertisingSetCallback() {
         override fun onAdvertisingSetStarted(set: AdvertisingSet?, txPower: Int, status: Int) {
             h.post {
-                if (status == ADVERTISE_SUCCESS) {
+                if (codedCallback !== this) return@post
+                codedRequestAt = 0L
+                if (status == ADVERTISE_SUCCESS && set != null) {
                     codedAdvertisingSet = set
                     _codedActive.value = true
                     events.log(EventCategory.RANGE, "long-range (Coded PHY) beacon on air at $txPower dBm")
                 } else {
-                    codedSet = false
-                    _codedActive.value = false
+                    stopCoded()
                     events.log(EventCategory.ERROR, "long-range (Coded PHY) beacon failed (status $status)")
                 }
             }
@@ -259,15 +325,19 @@ class Proximity(private val context: Context, private val selfId: String, privat
 
         override fun onAdvertisingEnabled(set: AdvertisingSet?, enable: Boolean, status: Int) {
             h.post {
-                if (set !== codedAdvertisingSet || status == ADVERTISE_SUCCESS) return@post
-                events.log(EventCategory.ERROR, "long-range (Coded PHY) beacon could not rearm (status $status)")
-                try {
-                    adapter?.bluetoothLeAdvertiser?.stopAdvertisingSet(this)
-                } catch (e: Exception) {
+                if (codedCallback !== this || set !== codedAdvertisingSet) return@post
+                codedRequestAt = 0L
+                if (status == ADVERTISE_SUCCESS || (enable && status == ADVERTISE_FAILED_ALREADY_STARTED)) {
+                    _codedActive.value = enable
+                    if (!enable) {
+                        h.removeCallbacks(ensureCoded)
+                        h.postDelayed(ensureCoded, REARM_DELAY_MS)
+                    }
+                } else {
+                    events.log(EventCategory.ERROR, "long-range (Coded PHY) beacon could not rearm (status $status)")
+                    stopCoded()
+                    h.postDelayed(ensureCoded, REARM_DELAY_MS)
                 }
-                codedSet = false
-                codedAdvertisingSet = null
-                _codedActive.value = false
             }
         }
     }
@@ -283,6 +353,7 @@ class Proximity(private val context: Context, private val selfId: String, privat
             }
             .build()
         try {
+            scanStartedAt = SystemClock.elapsedRealtime()
             scanner.startScan(listOf(filter), settings, scanCallback)
             scanning = true
         } catch (e: Exception) {
@@ -309,13 +380,14 @@ class Proximity(private val context: Context, private val selfId: String, privat
             val rssi = result.rssi
             val coded = result.primaryPhy == BluetoothDevice.PHY_LE_CODED
             val device = result.device
+            val seenAt = TimeUnit.NANOSECONDS.toMillis(result.timestampNanos)
             h.post {
+                if (!running) return@post
                 record(id, rssi, coded)
                 if (coded && id != selfId && result.isConnectable) {
-                    val now = SystemClock.elapsedRealtime()
-                    if (now - (lastCodedSighting[id] ?: 0L) >= SIGHTING_EVERY_MS) {
-                        lastCodedSighting[id] = now
-                        onCodedSighting?.invoke(id, device)
+                    if (seenAt - (lastCodedSighting[id] ?: 0L) >= SIGHTING_EVERY_MS) {
+                        lastCodedSighting[id] = seenAt
+                        onCodedSighting?.invoke(id, device, rssi, seenAt)
                     }
                 }
             }
@@ -366,6 +438,7 @@ class Proximity(private val context: Context, private val selfId: String, privat
         private const val FORGET_MS = 120_000L
         private const val REFRESH_MS = 10 * 60 * 1000L
         private const val RECOVER_MS = 7_000L
+        private const val REARM_DELAY_MS = 300L
         private const val SIGHTING_EVERY_MS = 2_000L
 
         /** Typical BLE RSSI at 1 m with high TX power; replaced by calibration. */

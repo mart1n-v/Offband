@@ -113,8 +113,8 @@ can't link at all.
   carries service data `7f3c1e2a-…` with the 8-byte device ID. Scanning runs in low-latency mode
   while networking is on. The ID in the beacon is only a hint.
 - **Who connects:** the **lower ID initiates**, and the higher one falls back after 10 s in case
-  the beacon is only heard one way. Failures back off from 2 s up to 20 s per peer. Only one
-  connection attempt runs at a time.
+  the beacon is only heard one way. Each phone prefers the strongest fresh beacon and abandons
+  stalled connection attempts so another peer can take a turn. Retry backoff applies per peer.
 - **Link.** Both sides request Coded S8 and wait for Android to report Coded PHY in both
   directions. A later change away from Coded closes the link. The central writes to
   RX `7f3c1e2c-…`. The peripheral sends notifications on TX `7f3c1e2d-…`. Both are in
@@ -135,9 +135,12 @@ can't link at all.
 - **Crowds:** there are at most **4 simultaneous links**. When a phone is full and someone new is
   heard, it drops the link that has been idle longest (more than 30 s with nothing in flight).
   That peer gets a 3-minute cooldown, so a phone in a crowd keeps meeting new people.
-- **Dead links:** a link with no traffic for 8 s gets a `PING`, which the peer answers with `PONG`.
-  A link silent for 25 s is dropped. If a peer relinks while our old link to it has gone quiet,
-  the old link is replaced. Unacknowledged messages stay queued and go out on the next link.
+- **Dead links:** a link with no traffic for 5 s gets a `PING`, which the peer answers with `PONG`.
+  A link silent for 15 s is dropped. If a peripheral disappears during a notification, the server
+  releases its send slot for the next peer. Repeated notification stalls trigger a fresh GATT
+  server registration while existing outbound links keep running. Discovery rearms the Coded
+  beacon on link changes and refreshes scanning after a drop. Unacknowledged messages stay queued
+  for the next encounter.
 - **Debug tail:** every message card shows the link for each hop. `← in · …` shows how the message
   arrived. `→ Name · …` shows each handoff, recorded when the `ACK` came back. For example
   `BLE long range · LE Coded (S8 requested)`. The same `[via …]` tail is on the OFFER, STORE and
@@ -164,6 +167,10 @@ can't link at all.
 6. **Recovery.** In a separate run, use C's debug control to suppress the ACK and disconnect
    after saving the message. Verify B retries on reconnect and C displays one copy. Repeat the
    delayed run with Bluetooth turned off and back on while B stays locked.
+7. **Self-healing.** Link three phones. Keep A and B within mutual Coded PHY range while C moves
+   out of range during a transfer. Once C is gone, send a private message each way between A and
+   B. Verify both arrive while C remains out of range. Repeat with A and B discovering each other
+   after C has left. Export the diagnostics on both remaining phones if they fail to reconnect.
 
 ## Measuring range
 

@@ -118,10 +118,10 @@ class MeshService : Service() {
             current.value = e
             acquireWakeLock()
             observeForNotification(e)
-            c.onPeripheralConnected = { p.rearmCoded() }
-            p.onCodedSighting = { id, device ->
-                c.seen(id, device)
-                e.onCodedSighting(id)
+            c.onDiscoveryRefresh = { refreshScan -> p.rearmCoded(refreshScan) }
+            p.onCodedSighting = { id, device, rssi, seenAt ->
+                c.seen(id, device, seenAt)
+                e.onCodedSighting(id, rssi, seenAt)
             }
             longRange = c
             e.start()
