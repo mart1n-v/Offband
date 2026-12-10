@@ -25,6 +25,8 @@ import dev.offlineconnect.Graph
 import dev.offlineconnect.R
 import dev.offlineconnect.data.Changes
 import dev.offlineconnect.data.EventCategory
+import dev.offlineconnect.sms.SmsGateway
+import dev.offlineconnect.sms.EmergencySmsSender
 import dev.offlineconnect.ui.MainActivity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -37,6 +39,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.flowOn
 
 /**
@@ -119,6 +122,8 @@ class MeshService : Service() {
             current.value = e
             acquireWakeLock()
             observeForNotification(e)
+            scope?.launch(Dispatchers.IO) { SmsGateway.run(applicationContext, identity) }
+            scope?.launch(Dispatchers.IO) { EmergencySmsSender.run(applicationContext, identity, e, p) }
             c.onDiscoveryRefresh = { refreshScan -> p.rearmCoded(refreshScan) }
             p.onCodedSighting = { id, device, rssi, seenAt ->
                 c.seen(id, device, seenAt)

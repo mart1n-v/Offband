@@ -73,8 +73,7 @@ class CodedLink(
         var coded = false
         var handshakeSent = false
         var peerNonce: ByteArray? = null
-        val controls = ArrayDeque<OutFrame>()
-        val data = ArrayDeque<OutFrame>()
+        val outbound = FrameSendQueue<OutFrame>()
         /** Finish the current frame before selecting a higher-priority one. */
         var sending: OutFrame? = null
         var busySince = 0L
@@ -190,6 +189,16 @@ class CodedLink(
         }
         enqueue(conn, TYPE_FRAME, frame, messageId)
         pump(conn)
+    }
+
+    /** Live IP packets may be dropped under backpressure. TCP handles retransmission. */
+    internal fun sendPacket(key: String, bytes: ByteArray) = h.post {
+        val conn = conns.values.firstOrNull { it.key == key && it.up } ?: return@post
+        val frame = OutFrame(bytes.size, Chunks.split(bytes, conn.mtu, TYPE_FRAME), SystemClock.elapsedRealtime(), false, null)
+        if (conn.outbound.enqueuePacket(frame)) {
+            markData(conn)
+            pump(conn)
+        }
     }
 
     fun close(key: String) = h.post {
@@ -457,7 +466,7 @@ class CodedLink(
     private fun enqueue(conn: Conn, type: Int, payload: ByteArray, messageId: String? = null) {
         val chunks = Chunks.split(payload, conn.mtu, type)
         val frame = OutFrame(payload.size, chunks, SystemClock.elapsedRealtime(), type == TYPE_FRAME, messageId)
-        if (messageId == null) conn.controls.addLast(frame) else conn.data.addLast(frame)
+        conn.outbound.enqueue(frame, isData = messageId != null)
         if (type == TYPE_FRAME) queuedFrames.merge(conn.key, 1, Int::plus)
         if (messageId != null) markData(conn)
     }
@@ -504,7 +513,7 @@ class CodedLink(
     /** Client writes are per link. All server notifications share one callback stream. */
     private fun pump(conn: Conn) {
         if (conns[conn.device.address] !== conn || !conn.ready || !conn.coded || conn.busySince != 0L || conn.retryScheduled) return
-        if (conn.sending == null && conn.controls.isEmpty() && conn.data.isEmpty()) return
+        if (conn.sending == null && conn.outbound.isEmpty()) return
         if (conn.central) sendNextChunk(conn) else {
             notifications.enqueue(conn.key)
             scheduleNotifications()
@@ -529,7 +538,7 @@ class CodedLink(
     }
 
     private fun sendNextChunk(conn: Conn) {
-        val frame = conn.sending ?: (conn.controls.removeFirstOrNull() ?: conn.data.removeFirstOrNull()) ?: return
+        val frame = conn.sending ?: conn.outbound.takeNext() ?: return
         conn.sending = frame
         val chunk = frame.chunks[frame.doneChunks]
         val result = try {

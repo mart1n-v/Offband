@@ -39,6 +39,25 @@ enum class Kind {
 
     /** "I exist": a sender's display name and key, so others can message it later. */
     ANNOUNCE,
+
+    /** Encrypted for a single SMS gateway or the original requester, respectively. */
+    SMS_REQUEST,
+    SMS_AUTO_REQUEST,
+    SMS_RESULT,
+    /** A signed, short-lived availability advertisement. */
+    SMS_AVAILABILITY,
+    INTERNET_INVITE,
+    INTERNET_PACKET;
+
+    val sealed get() = this == DIRECT || this == SMS_REQUEST || this == SMS_AUTO_REQUEST || this == SMS_RESULT ||
+        this == INTERNET_INVITE || this == INTERNET_PACKET
+    val ttlMs get() = when (this) {
+        SMS_REQUEST, SMS_AUTO_REQUEST -> SMS_REQUEST_TTL_MS
+        SMS_AVAILABILITY -> SMS_AVAILABILITY_TTL_MS
+        INTERNET_INVITE -> INTERNET_INVITE_TTL_MS
+        INTERNET_PACKET -> INTERNET_PACKET_TTL_MS
+        else -> MESSAGE_TTL_MS
+    }
 }
 
 private val b64 = Base64.getEncoder()
@@ -59,8 +78,8 @@ sealed interface Frame {
     }
 
     /**
-     * A signed, store-and-forward message. [body] is base64 ciphertext for DIRECT, the text for
-     * BROADCAST, and the display name for ANNOUNCE. Every relay verifies the signature.
+     * A signed, store-and-forward message. [body] is base64 ciphertext for sealed kinds, the
+     * text for BROADCAST, and the display name for ANNOUNCE. Every relay verifies the signature.
      */
     data class Data(
         val messageId: String,
@@ -181,9 +200,10 @@ object FrameCodec {
                 val senderId = o.str("senderId")
                 val recipientId = o.str("recipientId")
                 if (!isValidDeviceId(senderId)) throw ProtocolException("invalid senderId")
-                when (kind) {
-                    Kind.DIRECT -> if (!isValidDeviceId(recipientId)) throw ProtocolException("invalid recipientId")
-                    else -> if (recipientId != EVERYONE) throw ProtocolException("$kind must be addressed to everyone")
+                if (kind.sealed) {
+                    if (!isValidDeviceId(recipientId)) throw ProtocolException("invalid recipientId")
+                } else if (recipientId != EVERYONE) {
+                    throw ProtocolException("$kind must be addressed to everyone")
                 }
                 val expires = o.opt("expiresAt")
                 if (expires !is Number || expires.toDouble() != expires.toLong().toDouble()) {
@@ -192,9 +212,13 @@ object FrameCodec {
                 val body = o.str("body")
                 if (body.isEmpty()) throw ProtocolException("empty body")
                 val limit = when (kind) {
-                    Kind.DIRECT -> (MAX_TEXT_BYTES + 256) * 4 / 3 + 4 // base64 of ciphertext + header
+                    Kind.DIRECT, Kind.SMS_REQUEST, Kind.SMS_AUTO_REQUEST, Kind.SMS_RESULT, Kind.INTERNET_INVITE -> (MAX_TEXT_BYTES + 256) * 4 / 3 + 4
+                    Kind.INTERNET_PACKET -> (INTERNET_MTU + 256) * 4 / 3 + 4
                     Kind.BROADCAST -> MAX_TEXT_BYTES
                     Kind.ANNOUNCE -> MAX_NAME_BYTES
+                    Kind.SMS_AVAILABILITY -> if (body == SMS_RELAY_READY || body == SMS_RELAY_UNAVAILABLE) {
+                        SMS_RELAY_UNAVAILABLE.length
+                    } else throw ProtocolException("invalid SMS availability")
                 }
                 if (utf8Size(body) > limit) throw ProtocolException("body too large")
                 val senderKey = o.str("senderKey")

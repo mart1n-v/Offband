@@ -70,6 +70,8 @@ class Db(context: Context) : SQLiteOpenHelper(context, NAME, null, VERSION) {
         db.execSQL("CREATE INDEX messages_recipient ON messages(recipient_id)")
         db.execSQL("CREATE INDEX messages_expiry ON messages(expires_at)")
         db.execSQL("CREATE INDEX messages_sender ON messages(sender_id, stored_at)")
+        createSmsDispatch(db)
+        createSmsOutgoing(db)
     }
 
     override fun onConfigure(db: SQLiteDatabase) {
@@ -87,11 +89,41 @@ class Db(context: Context) : SQLiteOpenHelper(context, NAME, null, VERSION) {
             db.execSQL("ALTER TABLE messages ADD COLUMN received_via TEXT")
             db.execSQL("ALTER TABLE receipts ADD COLUMN via TEXT")
         }
+        if (oldVersion < 4) createSmsDispatch(db)
+        if (oldVersion < 5) createSmsOutgoing(db)
+    }
+
+    private fun createSmsDispatch(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE sms_dispatch (
+                request_id TEXT PRIMARY KEY NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+                state TEXT NOT NULL,
+                attempt_token TEXT,
+                changed_at INTEGER NOT NULL,
+                reported INTEGER NOT NULL DEFAULT 0
+            )
+            """.trimIndent(),
+        )
+    }
+
+    private fun createSmsOutgoing(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE sms_outgoing (
+                sender_id TEXT PRIMARY KEY NOT NULL,
+                number TEXT NOT NULL,
+                name TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                location TEXT
+            )
+            """.trimIndent(),
+        )
     }
 
     companion object {
         const val NAME = "offline-connect.db"
-        const val VERSION = 3
+        const val VERSION = 5
     }
 }
 

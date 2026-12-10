@@ -1,10 +1,12 @@
 package dev.offlineconnect.proto
 
 import dev.offlineconnect.crypto.Crypto
+import dev.offlineconnect.crypto.CryptoException
 import org.json.JSONObject
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -47,6 +49,60 @@ class FrameCodecTest {
         val f = FrameCodec.decode(FrameCodec.encode(signed(Kind.DIRECT, bobId, body))) as Frame.Data
         assertTrue(f.verify())
         assertArrayEquals("secret".toByteArray(), Crypto.open(bob.private, bob.public.encoded, Base64.getDecoder().decode(f.body), aad))
+    }
+
+    @Test fun emergencySmsIsSealedToItsGatewayAndKeepsTheTemplate() {
+        val gateway = Crypto.generateKeyPair()
+        val gatewayId = Crypto.deviceIdOf(gateway.public.encoded)
+        val relay = Crypto.generateKeyPair()
+        val request = SmsRequest(normalizeTestNumber("+1 (202) 555-0143")!!, "Ana", "Library entrance", "Need transport")
+        val aad = Frame.Data.aad(id, senderId, gatewayId)
+        val sealed = Crypto.seal(gateway.public.encoded, request.encode().toByteArray(), aad)
+        val received = FrameCodec.decode(
+            FrameCodec.encode(signed(Kind.SMS_REQUEST, gatewayId, Base64.getEncoder().encodeToString(sealed))),
+        ) as Frame.Data
+        assertTrue(received.verify())
+        assertEquals(SMS_REQUEST_TTL_MS, received.kind.ttlMs)
+        assertEquals(request, SmsRequest.decode(String(Crypto.open(gateway.private, gateway.public.encoded, sealed, aad))))
+        assertEquals("TEST SOS\nName: Ana\nLocation: Library entrance\nNeed: Need transport", request.text)
+        assertThrows(CryptoException::class.java) {
+            Crypto.open(relay.private, relay.public.encoded, sealed, aad)
+        }
+    }
+
+    @Test fun emergencySmsRejectsShortNumbersAndPublicAddresses() {
+        assertNull(normalizeTestNumber("112"))
+        assertNull(normalizeTestNumber("+911"))
+        assertNull(SmsRequest.decode("""{"number":"+12025550143","name":"Ana","need":"Need transport"}"""))
+        assertThrows(ProtocolException::class.java) {
+            FrameCodec.decode(FrameCodec.encode(signed(Kind.SMS_REQUEST, EVERYONE, "eA==")))
+        }
+        assertThrows(ProtocolException::class.java) {
+            FrameCodec.decode(FrameCodec.encode(signed(Kind.SMS_RESULT, EVERYONE, "eA==")))
+        }
+    }
+
+    @Test fun emergencySmsReportContainsOnlyTheRequestIdAndOutcome() {
+        val report = SmsReport(id, SmsOutcome.SENT)
+        assertEquals(report, SmsReport.decode(report.encode()))
+        assertNull(SmsReport.decode("$id:hello there"))
+        assertNull(SmsReport.decode("wrong-id:SENT"))
+    }
+
+    @Test fun signedSmsRelayAvailabilityCanBeWithdrawnAndDoesNotCarryNumbers() {
+        listOf(SMS_RELAY_READY, SMS_RELAY_UNAVAILABLE).forEach { state ->
+            val frame = signed(Kind.SMS_AVAILABILITY, EVERYONE, state)
+            val decoded = FrameCodec.decode(FrameCodec.encode(frame)) as Frame.Data
+            assertEquals(frame, decoded)
+            assertTrue(decoded.verify())
+            assertEquals(SMS_AVAILABILITY_TTL_MS, decoded.kind.ttlMs)
+        }
+        assertThrows(ProtocolException::class.java) {
+            FrameCodec.decode(FrameCodec.encode(signed(Kind.SMS_AVAILABILITY, EVERYONE, "+12025550143")))
+        }
+        assertThrows(ProtocolException::class.java) {
+            FrameCodec.decode(FrameCodec.encode(signed(Kind.SMS_AUTO_REQUEST, EVERYONE, "eA==")))
+        }
     }
 
     @Test fun authenticatedControlsRoundTrip() {

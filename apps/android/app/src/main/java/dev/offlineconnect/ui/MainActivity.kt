@@ -63,6 +63,7 @@ import dev.offlineconnect.identity.Identity
 import dev.offlineconnect.mesh.MeshService
 import dev.offlineconnect.mesh.MeshStatus
 import dev.offlineconnect.proto.EVERYONE
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.flowOf
@@ -86,6 +87,7 @@ private enum class PermissionAction { GrantOnly, StartNetworking, StartDiagnosti
 @Composable
 private fun OfflineConnect() {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val me by Graph.identity.identity.collectAsStateWithLifecycle()
     val engine by MeshService.engine.collectAsStateWithLifecycle()
     val statusFlow = remember(engine) { engine?.status ?: flowOf(MeshStatus()) }
@@ -95,6 +97,10 @@ private fun OfflineConnect() {
     var permissionAction by rememberSaveable { mutableStateOf(PermissionAction.GrantOnly) }
     var screen by rememberSaveable { mutableStateOf(Screen.Chat) }
     var showTransmission by rememberSaveable { mutableStateOf(false) }
+    val testNumber by Graph.settings.testSmsNumber.collectAsStateWithLifecycle()
+    var editingTestNumber by rememberSaveable { mutableStateOf(false) }
+    var queueingSms by remember { mutableStateOf(false) }
+    var reviewSmsId by rememberSaveable { mutableStateOf<String?>(null) }
     var thread by rememberSaveable { mutableStateOf<String?>(null) }
     var choosing by rememberSaveable { mutableStateOf(false) }
     var editingProfile by rememberSaveable { mutableStateOf(false) }
@@ -108,7 +114,7 @@ private fun OfflineConnect() {
     fun applyPermissionAction(action: PermissionAction) {
         if (action == PermissionAction.GrantOnly) return
         if (Permissions.missing(context, Permissions.required()).isNotEmpty()) {
-            Toast.makeText(context, "Allow nearby devices and location to start networking.", Toast.LENGTH_LONG).show()
+            Toast.makeText(context, "Allow nearby devices and location access to start the mesh.", Toast.LENGTH_LONG).show()
             return
         }
         if (action == PermissionAction.StartDiagnosticPings) Graph.settings.setSendProbes(true)
@@ -138,14 +144,54 @@ private fun OfflineConnect() {
     }
 
     val current = me
+    val smsStatus = emergencySmsState(current?.deviceId)
+    val pendingSms = pendingSmsReview(current?.deviceId)
     val openThread = thread.takeIf { screen == Screen.Chat && current != null }
     val transmissionOpen = screen == Screen.Settings && showTransmission
-    val storedContact = dbState<Person?>(null, openThread) {
-        openThread?.takeIf { it != EVERYONE }?.let(Graph.people::get)
+    val storedContact = dbState<Person?>(null, current?.deviceId to openThread) {
+        if (current != null && openThread != null && openThread != EVERYONE) {
+            Graph.people.get(openThread) ?: Graph.messages.replyContact(current.deviceId, openThread)
+        } else null
     }
     val person = people.firstOrNull { it.id == openThread } ?: storedContact?.takeIf { it.id == openThread }
     BackHandler(enabled = openThread != null || transmissionOpen) {
-        if (transmissionOpen) showTransmission = false else thread = null
+        when {
+            transmissionOpen -> showTransmission = false
+            else -> thread = null
+        }
+    }
+
+    fun queueEmergency() {
+        val sender = current
+        val number = testNumber
+        when {
+            queueingSms -> return
+            sender == null -> editingProfile = true
+            number == null -> {
+                screen = Screen.Settings
+                showTransmission = false
+                editingTestNumber = true
+            }
+            else -> {
+                queueingSms = true
+                scope.launch {
+                    try {
+                        val queued = withContext(Dispatchers.IO) {
+                            Graph.smsDispatch.queueOutgoing(sender, number, System.currentTimeMillis())
+                        }
+                        if (queued) Changes.bump()
+                        else Toast.makeText(context, "An emergency text is already active.", Toast.LENGTH_SHORT).show()
+                        if (MeshService.engine.value == null) requestPermissions(PermissionAction.StartNetworking)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        Toast.makeText(context, "Could not queue the emergency text.", Toast.LENGTH_SHORT).show()
+                    } finally {
+                        queueingSms = false
+                    }
+                }
+            }
+        }
     }
 
     Scaffold(
@@ -154,21 +200,14 @@ private fun OfflineConnect() {
             if (transmissionOpen) {
                 PageHeader("Transmission diagnostics", onBack = { showTransmission = false }, backDescription = "Back to settings")
             } else if (openThread == null) {
-                PageHeader(screen.title, action = if (screen == Screen.Chat && current != null) {
-                    {
-                        TextButton(onClick = { choosing = true }) {
-                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
-                                LineIcon(Glyph.Add, MaterialTheme.colorScheme.primary, size = 17.dp)
-                                Text("New chat")
-                            }
-                        }
-                    }
+                PageHeader(if (screen == Screen.Chat) "Emergency comms" else screen.title, action = if (screen == Screen.Chat && current != null) {
+                    { GlyphButton(Glyph.Add, "New chat") { choosing = true } }
                 } else null)
             } else {
                 val public = openThread == EVERYONE
                 PageHeader(
-                    if (public) "Nearby chat" else person?.name ?: Identity.shortId(openThread),
-                    subtitle = if (public) "Public conversation" else "Private conversation",
+                    if (public) "Nearby updates" else person?.name ?: Identity.shortId(openThread),
+                    subtitle = if (public) "Public channel" else "Private chat",
                     onBack = { thread = null },
                 )
             }
@@ -200,12 +239,18 @@ private fun OfflineConnect() {
                 } else {
                     ChatList(
                         me = current, people = people, status = status,
+                        smsStatus = smsStatus,
+                        onReviewSms = pendingSms?.let { request -> { reviewSmsId = request.id } },
+                        onEmergency = ::queueEmergency,
                         onProfile = { editingProfile = true },
                         onStart = { requestPermissions(PermissionAction.StartNetworking) },
                         onThread = { thread = it },
                     )
                 }
-                Screen.Map -> MapScreen()
+                Screen.Map -> MapScreen(hasName = current != null) {
+                    screen = Screen.Chat
+                    if (current != null) thread = EVERYONE else editingProfile = true
+                }
                 Screen.Settings -> if (transmissionOpen) TransmissionScreen(
                     me = current, people = people, status = status, active = engine != null, missing = missing,
                     onProfile = { editingProfile = true },
@@ -224,9 +269,11 @@ private fun OfflineConnect() {
                     },
                     onPermissions = { requestPermissions() },
                     onTransmission = { showTransmission = true },
+                    onTestSmsNumber = { editingTestNumber = true },
                     onReset = {
                         MeshService.stop(context)
                         Graph.identity.reset()
+                        Graph.settings.setSmsRelay(false)
                         Graph.events.log(EventCategory.SERVICE, "identity reset")
                         thread = null
                     },
@@ -243,6 +290,17 @@ private fun OfflineConnect() {
         )
     }
     if (editingProfile) ProfileDialog(current, onDismiss = { editingProfile = false })
+    if (editingTestNumber) EmergencyTestNumberDialog(testNumber, onDismiss = { editingTestNumber = false })
+    if (current != null && pendingSms != null && reviewSmsId == pendingSms.id) {
+        SmsReviewDialog(
+            me = current, message = pendingSms, sender = peerName(pendingSms.senderId, people),
+            onDismiss = { reviewSmsId = null },
+            onReviewed = { approved ->
+                reviewSmsId = null
+                if (approved && engine == null) requestPermissions(PermissionAction.StartNetworking)
+            },
+        )
+    }
 }
 
 @Composable
@@ -267,7 +325,7 @@ private fun PageHeader(
                     Text(
                         title,
                         style = if (onBack == null) MaterialTheme.typography.headlineLarge else MaterialTheme.typography.titleLarge,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        maxLines = if (onBack == null) 2 else 1, overflow = TextOverflow.Ellipsis,
                     )
                     if (subtitle != null) Text(subtitle, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
                 }
@@ -293,10 +351,10 @@ private fun ProfileDialog(me: Identity?, onDismiss: () -> Unit) {
     var saving by remember { mutableStateOf(false) }
     AlertDialog(
         onDismissRequest = { if (!saving) onDismiss() },
-        title = { Text(if (me == null) "Set up your profile" else "Edit display name") },
+        title = { Text(if (me == null) "Set your display name" else "Edit display name") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                if (me == null) Text("Choose the name others will see when you message them.")
+                if (me == null) Text("People on the mesh will see this name when you send a message.")
                 OutlinedTextField(
                     value = name, onValueChange = { name = it; error = null }, enabled = !saving,
                     label = { Text("Display name") }, singleLine = true, isError = error != null,

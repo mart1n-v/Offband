@@ -1,5 +1,6 @@
 package dev.offlineconnect.ui
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -42,6 +43,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.offlineconnect.Graph
@@ -56,6 +58,7 @@ import dev.offlineconnect.proto.EVERYONE
 import dev.offlineconnect.proto.Kind
 import dev.offlineconnect.proto.MAX_TEXT_BYTES
 import dev.offlineconnect.proto.utf8Size
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -66,6 +69,9 @@ internal fun ChatList(
     me: Identity?,
     people: List<Person>,
     status: MeshStatus,
+    smsStatus: EmergencySmsState?,
+    onReviewSms: (() -> Unit)?,
+    onEmergency: () -> Unit,
     onProfile: () -> Unit,
     onStart: () -> Unit,
     onThread: (String) -> Unit,
@@ -78,49 +84,67 @@ internal fun ChatList(
     }
     val known = remember(people) { people.associateBy { it.id } }
     val linked = status.authenticatedPeers.toSet()
+    val colors = MaterialTheme.colorScheme
 
-    LazyColumn(
-        Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 22.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        item { ConnectionStrip(status, showStart = me != null, onStart = onStart) }
-        if (me == null) {
-            item {
-                EmptyPanel(Glyph.Person, "Set up your profile", "Choose a name to start messaging.", "Choose name", onProfile)
-            }
-        } else {
-            item {
-                val last = previews[EVERYONE]
-                Surface(shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surface) {
-                    ChatRow(
-                        name = "Nearby chat", public = true, preview = last,
-                        description = "Public messages", onClick = { onThread(EVERYONE) },
-                    )
-                }
-            }
-            item {
-                Text("Private chats", Modifier.padding(start = 4.dp, top = 7.dp), style = MaterialTheme.typography.titleLarge)
-            }
-            val privateThreads = previews.keys.filter { it != EVERYONE }
-            if (privateThreads.isEmpty()) {
+    Column(Modifier.fillMaxSize()) {
+        LazyColumn(
+            Modifier.weight(1f).fillMaxWidth(),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            item { ConnectionStrip(status, showStart = me != null, onStart = onStart) }
+            if (onReviewSms != null) item { SmsReviewAction(onReviewSms) }
+            if (me == null) {
                 item {
                     EmptyPanel(
-                        Glyph.Lock, "No private messages yet",
-                        if (people.isEmpty()) "Start a private chat once your phone discovers someone." else "Use New chat to pick a person.",
+                        Glyph.Person, "Set your display name",
+                        "Use a name people can recognize when you send an update or ask for help.",
+                        "Choose name", onProfile,
                     )
                 }
             } else {
-                items(privateThreads, key = { it }) { id ->
-                    val person = known[id]
-                    Surface(shape = RoundedCornerShape(15.dp), color = MaterialTheme.colorScheme.surface) {
+                item {
+                    val last = previews[EVERYONE]
+                    Surface(
+                        shape = RoundedCornerShape(16.dp), color = colors.surface,
+                        border = BorderStroke(1.dp, colors.outlineVariant),
+                    ) {
                         ChatRow(
-                            name = person?.name ?: peerName(id, people), preview = previews[id], connected = id in linked,
-                            description = Identity.shortId(id), onClick = { onThread(id) },
+                            name = "Nearby updates", public = true, preview = last,
+                            description = "Public channel for safety updates", onClick = { onThread(EVERYONE) },
                         )
+                    }
+                }
+                item {
+                    Text("Private chats", Modifier.padding(start = 4.dp, top = 7.dp), style = MaterialTheme.typography.titleLarge)
+                }
+                val privateThreads = previews.keys.filter { it != EVERYONE }
+                if (privateThreads.isEmpty()) {
+                    item {
+                        EmptyPanel(
+                            Glyph.Lock, "No private chats yet",
+                            if (people.isEmpty()) "People will appear in New chat when the mesh discovers their phones." else "Use New chat to reach someone directly.",
+                        )
+                    }
+                } else {
+                    items(privateThreads, key = { it }) { id ->
+                        val person = known[id]
+                        Surface(
+                            shape = RoundedCornerShape(14.dp), color = colors.surface,
+                            border = BorderStroke(1.dp, colors.outlineVariant),
+                        ) {
+                            ChatRow(
+                                name = person?.name ?: peerName(id, people), preview = previews[id], connected = id in linked,
+                                description = Identity.shortId(id), onClick = { onThread(id) },
+                            )
+                        }
                     }
                 }
             }
         }
+        EmergencySmsAction(
+            smsStatus, onEmergency, Modifier.align(Alignment.End).padding(horizontal = 16.dp, vertical = 10.dp),
+        )
     }
 }
 
@@ -138,22 +162,19 @@ private fun ConnectionStrip(status: MeshStatus, showStart: Boolean, onStart: () 
     val colors = MaterialTheme.colorScheme
     val count = status.authenticatedPeers.size
     val label = when {
-        !status.running -> "Networking is off"
-        !status.codedAvailable -> "Bluetooth Coded PHY unavailable"
+        !status.running -> "Mesh is off"
+        !status.codedAvailable -> "Long-range Bluetooth unavailable"
         count == 0 -> "Looking for nearby phones"
         count == 1 -> "1 phone connected"
         else -> "$count phones connected"
     }
-    val tone = if (count > 0) colors.onSecondaryContainer else colors.onSurfaceVariant
-    Surface(color = if (count > 0) colors.secondaryContainer else colors.surfaceVariant, shape = RoundedCornerShape(12.dp)) {
-        Row(
-            Modifier.fillMaxWidth().padding(start = 12.dp, end = 8.dp).heightIn(min = 48.dp),
-            horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically,
-        ) {
-            LineIcon(Glyph.Signal, tone, size = 20.dp)
-            Text(label, Modifier.weight(1f), color = tone, style = MaterialTheme.typography.labelLarge)
-            if (showStart && !status.running) TextButton(onClick = onStart) { Text("Start") }
-        }
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 40.dp).padding(horizontal = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically,
+    ) {
+        LineIcon(Glyph.Signal, colors.onSurfaceVariant, size = 17.dp)
+        Text(label, Modifier.weight(1f), color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+        if (showStart && !status.running) TextButton(onClick = onStart) { Text("Start mesh") }
     }
 }
 
@@ -184,7 +205,7 @@ private fun ChatRow(
             Text(
                 if (message == null) description else if (message.origin == Origin.LOCAL) "You: ${message.plainText.orEmpty()}" else message.plainText.orEmpty(),
                 style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant,
-                maxLines = 1, overflow = TextOverflow.Ellipsis,
+                maxLines = if (public && message == null) 2 else 1, overflow = TextOverflow.Ellipsis,
             )
             if (message != null) Text(description, style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant)
         }
@@ -213,7 +234,7 @@ internal fun PeoplePicker(
                     label = { Text("Find a person") }, singleLine = true,
                     modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp), shape = RoundedCornerShape(14.dp),
                 )
-                ChatRow("Nearby chat", "Public messages", public = true, onClick = { onSelect(EVERYONE) })
+                ChatRow("Nearby updates", "Public channel", public = true, onClick = { onSelect(EVERYONE) })
                 HorizontalDivider()
             }
             if (filtered.isEmpty()) {
@@ -254,8 +275,8 @@ internal fun ConversationScreen(me: Identity, thread: String, person: Person?, p
 
     Column(Modifier.fillMaxSize().imePadding()) {
         val detail = when {
-            public -> "Anyone nearby can read messages here"
-            person == null -> "Waiting to rediscover this contact"
+            public -> "Anyone on the mesh can read these updates"
+            person == null -> "Waiting for this person’s key"
             thread in status.authenticatedPeers -> "${person.shortCode()} · Connected"
             else -> "${person.shortCode()} · Sends when a route is available"
         }
@@ -270,8 +291,9 @@ internal fun ConversationScreen(me: Identity, thread: String, person: Person?, p
         if (messages.isEmpty()) {
             Box(Modifier.weight(1f).fillMaxWidth().padding(20.dp), contentAlignment = Alignment.Center) {
                 EmptyPanel(
-                    if (public) Glyph.Chat else Glyph.Lock, "Start the conversation",
-                    if (public) "Send a message to everyone nearby." else "Only you and this person can read these messages.",
+                    if (public) Glyph.Chat else Glyph.Lock,
+                    if (public) "No nearby updates yet" else "Start a private chat",
+                    if (public) "Share a hazard, a safe route, or a request for help." else "Messages can travel through other phones. Only the two of you can read them.",
                 )
             }
         } else {
@@ -295,7 +317,7 @@ internal fun ConversationScreen(me: Identity, thread: String, person: Person?, p
                 ) {
                     OutlinedTextField(
                         value = text, onValueChange = { text = it.take(MAX_TEXT_BYTES * 2); error = null },
-                        enabled = canSend, placeholder = { Text("Message") },
+                        enabled = canSend, placeholder = { Text(if (public) "Write a public update" else "Write a message") },
                         modifier = Modifier.weight(1f).semantics { contentDescription = "Message" },
                         maxLines = 5, isError = warning != null, shape = RoundedCornerShape(20.dp),
                     )
@@ -308,15 +330,18 @@ internal fun ConversationScreen(me: Identity, thread: String, person: Person?, p
                             scope.launch {
                                 try {
                                     withContext(Dispatchers.IO) {
-                                        val msg = Graph.messages.queueText(me, person, body, System.currentTimeMillis())
+                                        val recipient = if (public) null else checkNotNull(person?.takeIf { it.id == thread })
+                                        val msg = Graph.messages.queueText(me, recipient, body, System.currentTimeMillis())
                                         MeshService.engine.value?.onMessageQueued()
                                         Graph.events.log(
                                             EventCategory.STORE,
                                             if (public) "queued new public broadcast" else "queued new private message to $thread",
-                                            peerId = person?.id, messageId = msg.id,
+                                            peerId = recipient?.id, messageId = msg.id,
                                         )
                                     }
                                     if (text == submitted) text = ""
+                                } catch (e: CancellationException) {
+                                    throw e
                                 } catch (e: Exception) {
                                     error = e.message ?: "Could not queue the message."
                                 } finally {
@@ -350,28 +375,40 @@ private fun MessageBubble(item: MessageWithReceipts, people: List<Person>) {
                 )
             }
             Surface(
-                color = if (outgoing) colors.primaryContainer else colors.surface,
-                contentColor = if (outgoing) colors.onPrimaryContainer else colors.onSurface,
+                color = if (outgoing) colors.inverseSurface else colors.surface,
+                contentColor = if (outgoing) colors.inverseOnSurface else colors.onSurface,
                 shape = if (outgoing) RoundedCornerShape(18.dp, 18.dp, 5.dp, 18.dp) else RoundedCornerShape(18.dp, 18.dp, 18.dp, 5.dp),
+                border = if (outgoing) null else BorderStroke(1.dp, colors.outlineVariant),
             ) {
                 SelectionContainer {
                     Text(message.plainText.orEmpty(), Modifier.padding(horizontal = 13.dp, vertical = 9.dp), style = MaterialTheme.typography.bodyLarge)
                 }
             }
-            Text(
-                shortTime(message.storedAt) + if (outgoing) " · ${handoffState(item)}" else "",
-                Modifier.padding(horizontal = 5.dp, vertical = 3.dp), color = colors.onSurfaceVariant,
-                style = MaterialTheme.typography.labelSmall,
-            )
+            Row(
+                Modifier.padding(horizontal = 5.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(shortTime(message.storedAt), color = colors.onSurfaceVariant, style = MaterialTheme.typography.labelSmall)
+                if (outgoing) {
+                    val state = handoffState(item)
+                    LineIcon(state.icon, colors.onSurfaceVariant, size = 13.dp)
+                    Text(state.label, color = colors.onSurfaceVariant, style = MaterialTheme.typography.labelMedium)
+                }
+            }
         }
     }
 }
 
-private fun handoffState(item: MessageWithReceipts): String = when {
-    item.message.kind == Kind.DIRECT && item.receipts.any { it.peerId == item.message.recipientId } -> "Delivered"
-    item.receipts.isNotEmpty() -> "Handed off"
-    item.message.isExpired(System.currentTimeMillis()) -> "Expired"
-    else -> "Queued"
+private enum class HandoffState(val label: String, val icon: Glyph) {
+    Delivered("Delivered", Glyph.DoubleCheck), Relayed("Handed off", Glyph.Check),
+    Expired("Expired", Glyph.Clock), Queued("Queued", Glyph.Clock),
+}
+
+private fun handoffState(item: MessageWithReceipts): HandoffState = when {
+    item.message.kind == Kind.DIRECT && item.receipts.any { it.peerId == item.message.recipientId } -> HandoffState.Delivered
+    item.receipts.isNotEmpty() -> HandoffState.Relayed
+    item.message.isExpired(System.currentTimeMillis()) -> HandoffState.Expired
+    else -> HandoffState.Queued
 }
 
 private fun Person.shortCode() = Identity.shortId(id)
@@ -388,16 +425,25 @@ internal fun EmptyPanel(glyph: Glyph, title: String, body: String, action: Strin
             Modifier.size(56.dp).background(colors.surfaceVariant, RoundedCornerShape(20.dp)),
             contentAlignment = Alignment.Center,
         ) { LineIcon(glyph, colors.primary, size = 26.dp) }
-        Text(title, style = MaterialTheme.typography.titleMedium, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+        Text(title, style = MaterialTheme.typography.titleLarge, textAlign = TextAlign.Center)
         Text(body, color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium,
-            textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+            textAlign = TextAlign.Center)
         if (action != null && onAction != null) Button(onClick = onAction) { Text(action) }
     }
 }
 
 @Composable
-internal fun MapScreen() {
+internal fun MapScreen(hasName: Boolean, onUpdates: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
     Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
-        EmptyPanel(Glyph.Pin, "Emergency map", "Emergency reports will appear here.")
+        Surface(
+            color = colors.surface, shape = RoundedCornerShape(18.dp), border = BorderStroke(1.dp, colors.outlineVariant),
+        ) {
+            EmptyPanel(
+                Glyph.Pin, "Map reports are unavailable",
+                "Share hazards, blocked roads, and requests for help in Nearby updates.",
+                if (hasName) "Open Nearby updates" else "Set display name", onUpdates,
+            )
+        }
     }
 }

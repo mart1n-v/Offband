@@ -59,10 +59,12 @@ not report the actual S2/S8 coding on air. The **1M** signal is the comparison b
 
 ## Screens
 
-- **Chat.** Read and send public messages in **Nearby chat**, or tap **New chat** to pick a person.
-  Private threads combine sent and received messages and show the current handoff status.
-- **Map.** Reserved for emergency reports.
-- **Settings.** Edit the display name, start or stop networking, and manage Android permissions
+- **Chat.** Share hazards and requests for help in **Nearby updates**, or tap **New chat** to pick a person.
+  Private threads combine sent and received messages and show the current handoff status. Use
+  **Emergency text** in the bottom-right corner to queue a one-way test SMS. The app uses your
+  saved destination and display name, captures a location fix, and picks an available relay.
+- **Map.** Opens **Nearby updates** for sharing hazards while map reports are unavailable.
+- **Settings.** Edit the display name, start or stop the mesh, and manage Android permissions
   and battery settings. Expand **Diagnostics** for link status, signal testing, and **Export log**.
   Open **Transmission diagnostics** for continuous pings, timing, and range markers. Debug builds
   show **Suppress next ACK** for testing interrupted handoffs.
@@ -139,7 +141,7 @@ These are the same rules as in the spec, applied to everyone.
 
 The only transport is [`mesh/CodedLink.kt`](app/src/main/java/dev/offlineconnect/mesh/CodedLink.kt).
 It carries the frames above. Both phones need a Bluetooth
-chip with LE Coded PHY. The **Networking** section in Settings shows the current radio state. A phone without Coded PHY
+chip with LE Coded PHY. The **Mesh connection** section in Settings shows the current radio state. A phone without Coded PHY
 can't link at all.
 
 - **Discovery:** each phone sends a connectable extended-advertising beacon on Coded PHY (S8). It
@@ -150,15 +152,17 @@ can't link at all.
   stalled connection attempts so another peer can take a turn. Retry backoff applies per peer.
 - **Link.** Both sides request Coded S8 and wait for Android to report Coded PHY in both
   directions. A later change away from Coded closes the link. The central writes to
-  RX `7f3c1e2c-…`. The peripheral sends notifications on TX `7f3c1e2d-…`. Both are in
+  RX `7f3c1e2c-…` without ATT responses on Android 10 and newer, and with responses on older Android
+  versions. The peripheral sends notifications on TX `7f3c1e2d-…`. Both are in
   service `7f3c1e2b-…`. Each chunk is 1 header byte (bit 7 = last, low bits: 1 = handshake,
   2 = frame) plus payload. A whole chunk is at most min(MTU − 3, 512) bytes, because Bluetooth caps
   an attribute value at 512 bytes. One GATT operation is in flight at a time, and a send the stack
   rejects is logged and drops the link instead of being retried silently.
-- **Speed.** Writes go without ATT responses (Android 10+), so several packets fit in one
-  connection event. While data flows, the central requests the short connection interval
-  (`CONNECTION_PRIORITY_HIGH`), and goes back to balanced after 20 s idle. Control frames go
-  ahead of queued data between frames. The ACK timer starts when the final data chunk completes.
+- **Scheduling.** While data flows, the central requests the short connection interval
+  (`CONNECTION_PRIORITY_HIGH`), and goes back to balanced after 20 s idle. A queued data frame
+  gets a turn after at most two control frames. Verified links also check for pending messages
+  every five seconds when there have been no other offers. The protocol ACK timer starts when the
+  final data chunk completes.
 - **Timing in the log (`DEBUG`):** `sent N B … in K chunk(s): X ms on air, Y ms queued` and
   `received N B … over X ms` for each message-sized frame. Each receipt line ends with
   `ACK X s after first send, N send(s)`.
@@ -184,15 +188,17 @@ can't link at all.
 
 ## Testing with two or three phones
 
-1. Install the same APK on every phone, enter a name and switch on **Offline networking** in Settings. Allow
+1. Install the same APK on every phone, enter a name and switch on **Offline mesh** in Settings. Allow
    everything; for location choose **While using the app**.
 2. Within seconds the phones link (`Linked: …`) and learn each other's names.
-3. **Public:** send a text in **Nearby chat**. The text appears in that chat on each phone, including
+3. **Public:** send a text in **Nearby updates**. The text appears in that chat on each phone, including
    phones that only got it through a relay.
 4. **Private through a stranger:**
    1. Let A and C meet once, or wait until their announcements have spread.
    2. Separate them, then send from A to C while A is linked only to B.
-   3. Bring B to C. The text appears in C’s private chat with A. Check both handoffs in the diagnostics logs.
+   3. Bring B to C. The text appears in C’s private chat with A. Reply from that chat while A
+      and C remain out of direct range. Verify the reply reaches A and check both handoffs for
+      each message in the diagnostics logs.
 5. **Delayed delivery.** Repeat five times with a different text each time and rotate which phone
    relays. Keep B locked with its app dismissed from Recents before A hands off, then end the A–B
    link before bringing C into reach. Verify both handoffs for the same message ID report Coded
@@ -204,6 +210,25 @@ can't link at all.
    out of range during a transfer. Once C is gone, send a private message each way between A and
    B. Verify both arrive while C remains out of range. Repeat with A and B discovering each other
    after C has left. Export the diagnostics on both remaining phones if they fail to reconnect.
+
+### Test emergency SMS
+
+1. Install 0.6.10 or newer across the mesh and start the mesh on A, B, and C. On A, open
+   **Settings → Emergency test number** and save a regular test number in international format.
+2. On C, select an active SIM as Android's default for SMS. Turn on **Settings → Relay test SMS**
+   and grant Android's SMS and phone permissions. C advertises availability on the mesh while
+   its SMS SIM has cellular service.
+3. Keep A and C outside direct BLE range with B linked to both. On A, tap **Emergency text** once.
+   The request waits for an available relay and keeps its original 15-minute expiry. The app
+   tries to get a location fix for 12 seconds and uses **Unavailable** if it cannot get one.
+4. Verify the destination receives one message beginning with `TEST SOS`, with A's name and
+   location when available. It comes from C's SIM. A shows **Test SMS sent** when C's Android
+   SMS service confirms the send and the confirmation returns through the mesh.
+
+The sender prefers the strongest fresh Coded PHY signal from a nearby relay. It uses a relay
+learned through the mesh when one is unavailable directly. After choosing, it encrypts the
+request for that relay so another phone cannot also send it. A relay retries explicit
+no-service failures during the request window.
 
 ## Measuring range
 

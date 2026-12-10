@@ -112,6 +112,7 @@ class MeshEngine(
         var since = connectedAt
         val sent = LinkedHashMap<String, Outstanding>()
         var carryRetryAt = 0L
+        var lastOfferAt = connectedAt
         /** Last DATA/ACK sent or received; pings don't count, so idle rotation still works. */
         var lastActivity = connectedAt
         /** Last time any bytes arrived from the peer, pings included: proof the link is alive. */
@@ -454,10 +455,10 @@ class MeshEngine(
         val existing = store.get(f.messageId)
         val rejection = when {
             f.expiresAt <= now -> "expired"
-            f.expiresAt > now + MESSAGE_TTL_MS + CLOCK_SKEW_MS -> "expiry too far in the future"
+            f.expiresAt > now + f.kind.ttlMs + CLOCK_SKEW_MS -> "expiry too far in the future"
             f.senderId == selfId && existing == null -> "claims to be from this phone"
             !f.verify() -> "bad signature or sender key"
-            existing == null && store.countFromSenderSince(f.senderId, now - RATE_WINDOW_MS) >= RATE_LIMIT ->
+            existing == null && store.countFromSenderSince(f.senderId, now - RATE_WINDOW_MS, f.kind == Kind.SMS_AVAILABILITY) >= RATE_LIMIT ->
                 "sender over rate limit ($RATE_LIMIT per hour)"
             else -> null
         }
@@ -470,7 +471,7 @@ class MeshEngine(
 
         // Only the recipient can read a DIRECT message; broadcasts and announcements are public.
         val plain = when (f.kind) {
-            Kind.DIRECT -> if (f.recipientId != selfId || existing != null) null else try {
+            Kind.DIRECT, Kind.SMS_REQUEST, Kind.SMS_AUTO_REQUEST, Kind.SMS_RESULT -> if (f.recipientId != selfId || existing != null) null else try {
                 String(
                     Crypto.open(
                         identity.privateKey, identity.publicKey, Base64.getDecoder().decode(f.body),
@@ -479,10 +480,10 @@ class MeshEngine(
                     Charsets.UTF_8,
                 )
             } catch (e: Exception) {
-                log(STORE, "rejected DIRECT from $peer: cannot decrypt (${e.message})", peerId = peer, messageId = f.messageId)
+                log(STORE, "rejected ${f.kind} from $peer: cannot decrypt (${e.message})", peerId = peer, messageId = f.messageId)
                 return
             }
-            Kind.BROADCAST, Kind.ANNOUNCE -> f.body
+            Kind.BROADCAST, Kind.ANNOUNCE, Kind.SMS_AVAILABILITY -> f.body
         }
 
         val result = try {
@@ -501,6 +502,7 @@ class MeshEngine(
                 log(
                     STORE,
                     when {
+                        forMe && f.kind != Kind.DIRECT -> "stored ${f.kind} from ${f.senderId} via $peer"
                         forMe -> "stored new private message ${f.senderId} -> me from $peer; in inbox"
                         f.kind == Kind.BROADCAST -> "stored new public broadcast from ${f.senderId} via $peer; in inbox and spreading"
                         f.kind == Kind.ANNOUNCE -> "learned ${f.body} (${f.senderId}) via $peer; spreading"
@@ -508,7 +510,7 @@ class MeshEngine(
                     } + " [via $medium]",
                     peerId = peer, messageId = f.messageId,
                 )
-                if (forMe && BuildConfig.DEBUG && settings.suppressNextAck.value) {
+                if (forMe && f.kind == Kind.DIRECT && BuildConfig.DEBUG && settings.suppressNextAck.value) {
                     settings.setSuppressNextAck(false)
                     log(DEBUG, "suppressing ACK after commit and disconnecting (debug control)", peerId = peer, messageId = f.messageId)
                     disconnect(link, "debug: ACK suppressed")
@@ -589,9 +591,10 @@ class MeshEngine(
     /** Fill a small window. Each receipt frees a slot for the next eligible message. */
     private fun offer(link: Link) {
         val peer = link.peerId ?: return
+        val now = SystemClock.elapsedRealtime()
+        link.lastOfferAt = now
         var slots = SEND_WINDOW - link.sent.values.count { it.occupyingSlot }
         if (slots == 0) return
-        val now = SystemClock.elapsedRealtime()
         val wall = System.currentTimeMillis()
         var offset = 0
         while (slots > 0) {
@@ -656,13 +659,15 @@ class MeshEngine(
                         disconnect(link, "authentication timeout")
                     }
                     LinkState.VERIFIED -> {
-                        if (link.carryRetryAt != 0L && now >= link.carryRetryAt) {
-                            link.carryRetryAt = 0
-                            offer(link)
+                        checkAlive(link, now)
+                        if (links[link.endpointId] === link) {
+                            val carryResumed = link.carryRetryAt != 0L && now >= link.carryRetryAt
+                            if (carryResumed) link.carryRetryAt = 0
+                            val retryReady = retryOutstanding(link, now, wall)
+                            // Pick up durable messages even if the UI's immediate wake-up is missed.
+                            if (carryResumed || retryReady || now - link.lastOfferAt >= QUEUE_SWEEP_MS) offer(link)
+                            tickProbe(link, now)
                         }
-                        retryOutstanding(link, now, wall)
-                        if (links[link.endpointId] === link) checkAlive(link, now)
-                        if (links[link.endpointId] === link) tickProbe(link, now)
                     }
                 }
             }
@@ -720,7 +725,7 @@ class MeshEngine(
     }
 
     /** A slow receipt frees its slot while the message waits for its next retry. */
-    private fun retryOutstanding(link: Link, now: Long, wall: Long) {
+    private fun retryOutstanding(link: Link, now: Long, wall: Long): Boolean {
         val iterator = link.sent.entries.iterator()
         var needsOffer = false
         while (iterator.hasNext()) {
@@ -741,7 +746,7 @@ class MeshEngine(
                 needsOffer = true
             }
         }
-        if (needsOffer) offer(link)
+        return needsOffer
     }
 
     // ---------------------------------------------------------------- helpers
@@ -766,6 +771,7 @@ class MeshEngine(
 
     companion object {
         private const val TICK_MS = 1_000L
+        private const val QUEUE_SWEEP_MS = 5_000L
         private const val PROBE_TIMEOUT_MS = 6_000L
         private const val MAX_QUEUED_FRAMES_FOR_PROBE = 4
         private const val HELLO_TIMEOUT_MS = 15_000L

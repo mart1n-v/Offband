@@ -9,7 +9,11 @@ import dev.offlineconnect.proto.EVERYONE
 import dev.offlineconnect.proto.Frame
 import dev.offlineconnect.proto.Kind
 import dev.offlineconnect.proto.MAX_TEXT_BYTES
-import dev.offlineconnect.proto.MESSAGE_TTL_MS
+import dev.offlineconnect.proto.SMS_AVAILABILITY_TTL_MS
+import dev.offlineconnect.proto.SMS_RELAY_READY
+import dev.offlineconnect.proto.SMS_RELAY_UNAVAILABLE
+import dev.offlineconnect.proto.SmsReport
+import dev.offlineconnect.proto.SmsRequest
 import dev.offlineconnect.proto.utf8Size
 import java.util.Base64
 import java.util.UUID
@@ -66,17 +70,55 @@ class MessageStore(private val db: Db) {
         require(text.isNotEmpty()) { "Message is empty" }
         require(utf8Size(text) <= MAX_TEXT_BYTES) { "Message exceeds $MAX_TEXT_BYTES bytes" }
         require(recipient?.id != identity.deviceId) { "Pick someone else" }
-        val id = UUID.randomUUID().toString()
         return if (recipient == null) {
-            insertLocal(identity, id, Kind.BROADCAST, EVERYONE, text, plainText = text, now)
-        } else {
-            val sealed = Crypto.seal(
-                Base64.getDecoder().decode(recipient.publicKey),
-                text.toByteArray(Charsets.UTF_8),
-                Frame.Data.aad(id, identity.deviceId, recipient.id),
-            )
-            insertLocal(identity, id, Kind.DIRECT, recipient.id, b64.encodeToString(sealed), plainText = text, now)
-        }
+            insertLocal(identity, UUID.randomUUID().toString(), Kind.BROADCAST, EVERYONE, text, plainText = text, now)
+        } else queueSealed(identity, recipient, Kind.DIRECT, text, now)
+    }
+
+    internal fun queueAutomaticSms(identity: Identity, gateway: Person, request: SmsRequest, now: Long, expiresAt: Long) =
+        queueSealed(identity, gateway, Kind.SMS_AUTO_REQUEST, request.encode(), now, expiresAt)
+
+    internal fun announceSmsRelay(identity: Identity, available: Boolean, now: Long) {
+        val body = if (available) SMS_RELAY_READY else SMS_RELAY_UNAVAILABLE
+        insertLocal(identity, UUID.randomUUID().toString(), Kind.SMS_AVAILABILITY, EVERYONE, body, body, now)
+    }
+
+    internal fun lastSmsRelayAnnouncement(selfId: String): StoredMessage? = db.readableDatabase.rawQuery(
+        "SELECT * FROM messages WHERE kind = 'SMS_AVAILABILITY' AND origin = 'LOCAL' AND sender_id = ? " +
+            "ORDER BY expires_at DESC, id DESC LIMIT 1",
+        arrayOf(selfId),
+    ).use { it.messages().firstOrNull() }
+
+    internal fun availableSmsRelays(selfId: String, now: Long): List<StoredMessage> = db.readableDatabase.rawQuery(
+        """
+        SELECT * FROM messages m
+        WHERE m.kind = 'SMS_AVAILABILITY' AND m.sender_id != ? AND m.origin = 'REMOTE'
+          AND m.body = ? AND m.expires_at > ? AND m.stored_at > ?
+          AND NOT EXISTS (
+              SELECT 1 FROM messages newer
+              WHERE newer.kind = m.kind AND newer.sender_id = m.sender_id
+                AND (newer.expires_at > m.expires_at OR (newer.expires_at = m.expires_at AND newer.id > m.id))
+          )
+        """.trimIndent(),
+        arrayOf(selfId, SMS_RELAY_READY, now.toString(), (now - SMS_AVAILABILITY_TTL_MS).toString()),
+    ).use { it.messages() }
+
+    internal fun queueSmsReport(identity: Identity, request: StoredMessage, report: SmsReport, now: Long) =
+        queueSealed(
+            identity, Person(request.senderId, Identity.shortId(request.senderId), request.senderKey, request.storedAt, null),
+            Kind.SMS_RESULT, report.encode(), now,
+        )
+
+    private fun queueSealed(
+        identity: Identity, person: Person, kind: Kind, text: String, now: Long, expiresAt: Long = now + kind.ttlMs,
+    ): StoredMessage {
+        require(person.id != identity.deviceId && kind.sealed && utf8Size(text) <= MAX_TEXT_BYTES)
+        val id = UUID.randomUUID().toString()
+        val sealed = Crypto.seal(
+            Base64.getDecoder().decode(person.publicKey), text.toByteArray(Charsets.UTF_8),
+            Frame.Data.aad(id, identity.deviceId, person.id),
+        )
+        return insertLocal(identity, id, kind, person.id, b64.encodeToString(sealed), text, now, expiresAt)
     }
 
     /** "I am here, this is my name and key": spread to everyone so they can message us later. */
@@ -85,8 +127,8 @@ class MessageStore(private val db: Db) {
 
     private fun insertLocal(
         identity: Identity, id: String, kind: Kind, recipientId: String, body: String, plainText: String, now: Long,
+        expiresAt: Long = now + kind.ttlMs,
     ): StoredMessage {
-        val expiresAt = now + MESSAGE_TTL_MS
         val signature = Crypto.sign(
             identity.privateKey,
             Frame.Data.signedBytes(id, kind, identity.deviceId, identity.publicKeyB64, recipientId, expiresAt, body),
@@ -157,7 +199,9 @@ class MessageStore(private val db: Db) {
               AND (m.received_from IS NULL OR m.received_from != ?)
               AND NOT EXISTS (SELECT 1 FROM receipts r WHERE r.message_id = m.id AND r.peer_id = ?)
               AND (? = '0' OR m.recipient_id = ?)
-            ORDER BY CASE WHEN m.recipient_id = ? THEN 0 WHEN m.kind = 'ANNOUNCE' THEN 2 ELSE 1 END,
+            ORDER BY CASE WHEN m.recipient_id = ? THEN 0
+                          WHEN m.kind IN ('SMS_REQUEST', 'SMS_AUTO_REQUEST', 'SMS_RESULT', 'SMS_AVAILABILITY') THEN 1
+                          WHEN m.kind = 'ANNOUNCE' THEN 3 ELSE 2 END,
                      m.stored_at, m.id
             LIMIT ? OFFSET ?
             """.trimIndent(),
@@ -193,16 +237,17 @@ class MessageStore(private val db: Db) {
         db.readableDatabase.rawQuery(
             """
             SELECT COUNT(*) FROM messages m
-            WHERE m.expires_at > ? AND m.recipient_id != ? AND m.kind != 'ANNOUNCE'
+            WHERE m.expires_at > ? AND m.recipient_id != ? AND m.kind NOT IN ('ANNOUNCE', 'SMS_AVAILABILITY')
               AND NOT EXISTS (SELECT 1 FROM receipts r WHERE r.message_id = m.id)
             """.trimIndent(),
             arrayOf(now.toString(), selfId),
         ).use { if (it.moveToFirst()) it.getInt(0) else 0 }
 
     /** For the per-sender rate limit applied to strangers' messages. */
-    fun countFromSenderSince(senderId: String, since: Long): Int =
+    fun countFromSenderSince(senderId: String, since: Long, availability: Boolean): Int =
         db.readableDatabase.rawQuery(
-            "SELECT COUNT(*) FROM messages WHERE sender_id = ? AND stored_at > ? AND origin = 'REMOTE'",
+            "SELECT COUNT(*) FROM messages WHERE sender_id = ? AND stored_at > ? AND origin = 'REMOTE' " +
+                "AND kind ${if (availability) "=" else "!="} 'SMS_AVAILABILITY'",
             arrayOf(senderId, since.toString()),
         ).use { if (it.moveToFirst()) it.getInt(0) else 0 }
 
@@ -220,6 +265,7 @@ class MessageStore(private val db: Db) {
     fun prune(selfId: String, now: Long, cap: Int): Int {
         val w = db.writableDatabase
         var deleted = w.delete("messages", "$CARRIED AND expires_at <= ?", arrayOf(selfId, now.toString()))
+        deleted += w.delete("messages", "kind = 'SMS_AVAILABILITY' AND origin = 'LOCAL' AND expires_at <= ?", arrayOf(now.toString()))
         deleted += w.delete(
             "messages",
             "expires_at <= ? AND id IN (SELECT id FROM messages WHERE $REMOTE_BROADCASTS ORDER BY stored_at DESC LIMIT -1 OFFSET ?)",
@@ -230,22 +276,47 @@ class MessageStore(private val db: Db) {
 
     fun outbox(selfId: String): List<MessageWithReceipts> =
         withReceipts(
-            "SELECT * FROM messages WHERE origin = 'LOCAL' AND kind != 'ANNOUNCE' AND sender_id = ? ORDER BY stored_at DESC LIMIT 200",
+            "SELECT * FROM messages WHERE origin = 'LOCAL' AND kind IN ('DIRECT', 'BROADCAST') AND sender_id = ? ORDER BY stored_at DESC LIMIT 200",
             selfId,
         )
 
     /** Private messages addressed here, plus public broadcasts from others. */
     fun inbox(selfId: String): List<MessageWithReceipts> =
         withReceipts(
-            "SELECT * FROM messages WHERE origin = 'REMOTE' AND (recipient_id = ?1 OR kind = 'BROADCAST') " +
+            "SELECT * FROM messages WHERE origin = 'REMOTE' AND ((kind = 'DIRECT' AND recipient_id = ?1) OR kind = 'BROADCAST') " +
                 "AND sender_id != ?1 ORDER BY stored_at DESC LIMIT 300",
             selfId,
         )
+
+    fun latestSmsRequest(selfId: String): MessageWithReceipts? =
+        withReceipts(
+            "SELECT * FROM messages WHERE kind IN ('SMS_REQUEST', 'SMS_AUTO_REQUEST') AND origin = 'LOCAL' AND sender_id = ? " +
+                "ORDER BY stored_at DESC, id DESC LIMIT 1", selfId,
+        ).firstOrNull()
+
+    fun smsReport(request: StoredMessage): SmsReport? =
+        db.readableDatabase.rawQuery(
+            "SELECT plain_text FROM messages WHERE kind = 'SMS_RESULT' AND origin = 'REMOTE' " +
+                "AND sender_id = ? AND recipient_id = ? AND plain_text LIKE ? ORDER BY stored_at DESC LIMIT 1",
+            arrayOf(request.recipientId, request.senderId, "${request.id}:%"),
+        ).use { if (it.moveToFirst()) SmsReport.decode(it.getString(0))?.takeIf { report -> report.requestId == request.id } else null }
 
     fun countCarried(selfId: String, now: Long): Int = db.readableDatabase.rawQuery(
         "SELECT COUNT(*) FROM messages WHERE origin = 'REMOTE' AND recipient_id != ? AND kind != 'ANNOUNCE' AND expires_at > ?",
         arrayOf(selfId, now.toString()),
     ).use { if (it.moveToFirst()) it.getInt(0) else 0 }
+
+    /** A relayed private message contains a verified sender key even if its announcement hasn't arrived. */
+    fun replyContact(selfId: String, peerId: String): Person? = db.readableDatabase.rawQuery(
+        "SELECT sender_key, stored_at FROM messages " +
+            "WHERE origin = 'REMOTE' AND kind = 'DIRECT' AND sender_id = ? AND recipient_id = ? " +
+            "AND plain_text IS NOT NULL ORDER BY stored_at DESC LIMIT 1",
+        arrayOf(peerId, selfId),
+    ).use { cursor ->
+        if (cursor.moveToFirst()) {
+            Person(peerId, Identity.shortId(peerId), cursor.getString(0), cursor.getLong(1), lastMet = null)
+        } else null
+    }
 
     /** Inbound and outbound messages in one conversation, newest first. */
     fun conversation(selfId: String, peerId: String): List<MessageWithReceipts> = if (peerId == EVERYONE) {

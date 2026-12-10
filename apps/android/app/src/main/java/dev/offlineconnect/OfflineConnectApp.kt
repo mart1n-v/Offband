@@ -7,6 +7,7 @@ import dev.offlineconnect.data.Db
 import dev.offlineconnect.data.EventLog
 import dev.offlineconnect.data.MessageStore
 import dev.offlineconnect.data.People
+import dev.offlineconnect.data.SmsDispatch
 import dev.offlineconnect.identity.IdentityStore
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -32,12 +33,15 @@ object Graph {
         private set
     lateinit var settings: Settings
         private set
+    internal lateinit var smsDispatch: SmsDispatch
+        private set
 
     fun init(context: Context) {
         if (::db.isInitialized) return
         val app = context.applicationContext
         db = Db(app)
         messages = MessageStore(db)
+        smsDispatch = SmsDispatch(db, messages)
         events = EventLog(db)
         people = People(db)
         identity = IdentityStore(app)
@@ -56,6 +60,21 @@ class Settings(private val prefs: SharedPreferences) {
     private val suppressState = MutableStateFlow(prefs.getBoolean(KEY_SUPPRESS_ACK, false))
     private val probeState = MutableStateFlow(prefs.getBoolean(KEY_SEND_PROBES, false))
     val sendProbes: StateFlow<Boolean> = probeState
+    private val testSmsNumberState = MutableStateFlow(prefs.getString(KEY_TEST_SMS_NUMBER, null))
+    val testSmsNumber: StateFlow<String?> = testSmsNumberState
+    private val smsRelayState = MutableStateFlow(prefs.getLong(KEY_SMS_RELAY_ENABLED_AT, 0).takeIf { it > 0 })
+    val smsRelayEnabledAt: StateFlow<Long?> = smsRelayState
+
+    fun setTestSmsNumber(number: String?) {
+        prefs.edit().putString(KEY_TEST_SMS_NUMBER, number).apply()
+        testSmsNumberState.value = number
+    }
+
+    fun setSmsRelay(enabled: Boolean) {
+        val since = if (enabled) smsRelayState.value ?: System.currentTimeMillis() else null
+        prefs.edit().putLong(KEY_SMS_RELAY_ENABLED_AT, since ?: 0).apply()
+        smsRelayState.value = since
+    }
 
     fun setSendProbes(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_SEND_PROBES, enabled).apply()
@@ -82,5 +101,7 @@ class Settings(private val prefs: SharedPreferences) {
         const val KEY_ENABLED = "networking_enabled"
         const val KEY_SUPPRESS_ACK = "debug_suppress_next_ack"
         const val KEY_SEND_PROBES = "send_transmission_probes"
+        const val KEY_TEST_SMS_NUMBER = "sender_test_sms_number"
+        const val KEY_SMS_RELAY_ENABLED_AT = "sms_relay_enabled_at"
     }
 }

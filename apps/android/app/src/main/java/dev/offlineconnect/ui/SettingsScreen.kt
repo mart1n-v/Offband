@@ -1,5 +1,6 @@
 package dev.offlineconnect.ui
 
+import androidx.compose.foundation.BorderStroke
 import android.Manifest
 import android.content.Intent
 import android.net.Uri
@@ -55,6 +56,7 @@ import dev.offlineconnect.mesh.MeshService
 import dev.offlineconnect.mesh.MeshStatus
 import dev.offlineconnect.mesh.Proximity.Companion.BEACON_FRESH_MS
 import dev.offlineconnect.mesh.Signal
+import dev.offlineconnect.sms.SmsGateway
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
@@ -73,6 +75,7 @@ internal fun SettingsScreen(
     onNetworking: (Boolean) -> Unit,
     onPermissions: () -> Unit,
     onTransmission: () -> Unit,
+    onTestSmsNumber: () -> Unit,
     onReset: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -85,7 +88,7 @@ internal fun SettingsScreen(
         verticalArrangement = Arrangement.spacedBy(19.dp),
     ) {
         item {
-            SettingsGroup("Profile") {
+            SettingsGroup("Device") {
                 Row(
                     Modifier.fillMaxWidth().padding(14.dp),
                     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -94,7 +97,10 @@ internal fun SettingsScreen(
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                         Text(me?.name ?: "Display name", style = MaterialTheme.typography.titleMedium)
                         if (me != null) SelectionContainer {
-                            Text("Device ID ${me.shortId}", style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                            Text(
+                                "Device ID ${me.shortId}", style = MaterialTheme.typography.bodySmall,
+                                color = colors.onSurfaceVariant, fontFamily = FontFamily.Monospace,
+                            )
                         } else {
                             Text("Choose the name others see.", style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
                         }
@@ -104,12 +110,12 @@ internal fun SettingsScreen(
             }
         }
         item {
-            SettingsGroup("Networking") {
+            SettingsGroup("Mesh connection") {
                 val peers = status.authenticatedPeers.size
                 val summary = when {
                     me == null -> "Set a display name to start."
                     !active -> "Off"
-                    !status.codedAvailable -> "Bluetooth Coded PHY unavailable"
+                    !status.codedAvailable -> "Long-range Bluetooth unavailable"
                     peers == 0 -> "Looking for nearby phones"
                     peers == 1 -> "1 phone connected"
                     else -> "$peers phones connected"
@@ -120,12 +126,12 @@ internal fun SettingsScreen(
                 ) {
                     LineIcon(Glyph.Signal, if (active) colors.secondary else colors.outline)
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                        Text("Offline networking", style = MaterialTheme.typography.titleMedium)
+                        Text("Offline mesh", style = MaterialTheme.typography.titleMedium)
                         Text(summary, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
                     }
                     Switch(
                         checked = active, onCheckedChange = onNetworking, enabled = me != null,
-                        modifier = Modifier.semantics { contentDescription = "Offline networking" },
+                        modifier = Modifier.semantics { contentDescription = "Offline mesh" },
                     )
                 }
                 SettingsDivider()
@@ -146,11 +152,14 @@ internal fun SettingsScreen(
                     SettingsRow("Android app settings", "Manage access if a permission was denied") { openAppSettings(context) }
                 }
                 SettingsDivider()
-                SettingsRow("Battery settings", "Manage how Android runs networking in the background") { openBatterySettings(context) }
+                SettingsRow("Battery settings", "Manage how Android keeps the mesh running in the background") { openBatterySettings(context) }
             }
         }
         item {
-            SettingsGroup("About") {
+            SmsSettings(onTestSmsNumber)
+        }
+        item {
+            SettingsGroup("Tools and app") {
                 SettingsRow(
                     "Diagnostics", "Logs, signal strength, and relay tests", expanded = diagnostics,
                     onClick = { diagnostics = !diagnostics },
@@ -169,12 +178,52 @@ internal fun SettingsScreen(
 }
 
 @Composable
+private fun SmsSettings(onTestSmsNumber: () -> Unit) {
+    val context = LocalContext.current
+    val testNumber by Graph.settings.testSmsNumber.collectAsStateWithLifecycle()
+    val enabledAt by Graph.settings.smsRelayEnabledAt.collectAsStateWithLifecycle()
+    val supported = SmsGateway.supported(context)
+    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        if (SmsGateway.hasRelayPermissions(context)) Graph.settings.setSmsRelay(true)
+        else Toast.makeText(context, "Allow SMS and phone permissions to relay test texts.", Toast.LENGTH_LONG).show()
+    }
+
+    SettingsGroup("Emergency text") {
+        SettingsRow("Emergency test number", testNumber ?: "Set where this phone sends test messages", onClick = onTestSmsNumber)
+        SettingsDivider()
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 15.dp, vertical = 13.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Text("Relay test SMS", style = MaterialTheme.typography.titleSmall)
+                Text(
+                    if (supported) "Allow automatic test SMS from the mesh. Carrier charges may apply."
+                    else "This phone cannot send carrier SMS.",
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Switch(
+                checked = enabledAt != null && SmsGateway.hasRelayPermissions(context),
+                enabled = supported,
+                onCheckedChange = { enabled ->
+                    if (!enabled || SmsGateway.hasRelayPermissions(context)) Graph.settings.setSmsRelay(enabled)
+                    else permission.launch(SmsGateway.relayPermissions)
+                },
+                modifier = Modifier.semantics { contentDescription = "Relay test SMS" },
+            )
+        }
+    }
+}
+
+@Composable
 private fun SettingsGroup(title: String, content: @Composable () -> Unit) {
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text(title, Modifier.padding(start = 4.dp), style = MaterialTheme.typography.titleMedium)
         Surface(
             modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(19.dp),
             color = MaterialTheme.colorScheme.surface,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
         ) { Column { content() } }
     }
 }
