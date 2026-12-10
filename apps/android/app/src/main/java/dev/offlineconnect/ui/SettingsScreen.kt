@@ -2,8 +2,10 @@ package dev.offlineconnect.ui
 
 import androidx.compose.foundation.BorderStroke
 import android.Manifest
+import android.app.Activity
 import android.content.Intent
 import android.net.Uri
+import android.net.VpnService
 import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -19,6 +21,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.AlertDialog
@@ -52,6 +55,8 @@ import dev.offlineconnect.Graph
 import dev.offlineconnect.data.EventCategory
 import dev.offlineconnect.data.Person
 import dev.offlineconnect.identity.Identity
+import dev.offlineconnect.internet.InternetStatus
+import dev.offlineconnect.internet.MeshVpnService
 import dev.offlineconnect.mesh.MeshService
 import dev.offlineconnect.mesh.MeshStatus
 import dev.offlineconnect.mesh.Proximity.Companion.BEACON_FRESH_MS
@@ -156,6 +161,9 @@ internal fun SettingsScreen(
             }
         }
         item {
+            InternetSettings(people)
+        }
+        item {
             SmsSettings(onTestSmsNumber)
         }
         item {
@@ -174,6 +182,73 @@ internal fun SettingsScreen(
                 SettingsRow("Offline Connect", "Version ${BuildConfig.VERSION_NAME}")
             }
         }
+    }
+}
+
+@Composable
+private fun InternetSettings(people: List<Person>) {
+    val context = LocalContext.current
+    val relay by MeshService.internet.collectAsStateWithLifecycle()
+    val statusFlow = remember(relay) { relay?.status ?: flowOf(InternetStatus()) }
+    val internet by statusFlow.collectAsStateWithLifecycle(initialValue = InternetStatus())
+    var chooseRecipient by rememberSaveable { mutableStateOf(false) }
+    var requestedGateway by rememberSaveable { mutableStateOf<String?>(null) }
+    val consent = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        val gateway = requestedGateway
+        requestedGateway = null
+        if (result.resultCode == Activity.RESULT_OK && gateway != null) MeshVpnService.start(context, gateway)
+    }
+
+    SettingsGroup("Mesh internet") {
+        val sharing = internet.sharingWith
+        val connected = internet.connectedTo
+        when {
+            relay == null -> SettingsRow("Mesh internet is off", "Start the offline mesh to share or use internet.")
+            sharing != null -> SettingsRow(
+                title = "Stop sharing with ${peerName(sharing, people)}",
+                subtitle = if (internet.upstreamReady) "Sharing this phone’s connection" else "Waiting for internet on this phone",
+            ) { relay?.shareWith(null) }
+            connected != null -> SettingsRow("Disconnect", "Using ${peerName(connected, people)} as the internet gateway") {
+                MeshVpnService.stop(context)
+            }
+            else -> {
+                SettingsRow("Share this phone’s internet", if (people.isEmpty()) "Meet a mesh peer first." else "Choose one device to allow.") {
+                    if (people.isNotEmpty()) chooseRecipient = true
+                }
+                SettingsDivider()
+                if (internet.gateways.isEmpty()) {
+                    SettingsRow("Use mesh internet", "Waiting for a phone to share with this device.")
+                }
+                internet.gateways.forEach { gateway ->
+                    SettingsRow("Connect through ${peerName(gateway, people)}", "Route IPv4 through an Android VPN.") {
+                        val permission = VpnService.prepare(context)
+                        if (permission == null) MeshVpnService.start(context, gateway)
+                        else {
+                            requestedGateway = gateway
+                            consent.launch(permission)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (chooseRecipient && relay != null) {
+        AlertDialog(
+            onDismissRequest = { chooseRecipient = false },
+            title = { Text("Share internet with") },
+            text = {
+                LazyColumn(Modifier.fillMaxWidth().heightIn(max = 320.dp)) {
+                    items(people, key = { it.id }) { person ->
+                        SettingsRow(peerName(person.id, people), "Allow this device to use your connection.") {
+                            chooseRecipient = false
+                            relay?.shareWith(person)
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { chooseRecipient = false }) { Text("Cancel") } },
+        )
     }
 }
 

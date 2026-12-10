@@ -25,6 +25,7 @@ import dev.offlineconnect.Graph
 import dev.offlineconnect.R
 import dev.offlineconnect.data.Changes
 import dev.offlineconnect.data.EventCategory
+import dev.offlineconnect.internet.InternetRelay
 import dev.offlineconnect.sms.SmsGateway
 import dev.offlineconnect.sms.EmergencySmsSender
 import dev.offlineconnect.ui.MainActivity
@@ -119,6 +120,7 @@ class MeshService : Service() {
             val e = MeshEngine(identity, Graph.messages, Graph.people, Graph.events, Graph.settings, c) { p.codedSupported }
             c.listener = e.codedListener
             engine = e
+            currentInternet.value = InternetRelay(applicationContext, identity, e)
             current.value = e
             acquireWakeLock()
             observeForNotification(e)
@@ -156,6 +158,8 @@ class MeshService : Service() {
     }
 
     private fun shutdown() {
+        currentInternet.value?.close()
+        currentInternet.value = null
         scope?.cancel()
         scope = null
         engine?.let {
@@ -302,6 +306,9 @@ class MeshService : Service() {
 
         /** BLE signal-strength beacon, running alongside the engine. */
         val proximity: StateFlow<Proximity?> = currentProximity
+
+        private val currentInternet = MutableStateFlow<InternetRelay?>(null)
+        internal val internet: StateFlow<InternetRelay?> = currentInternet
 
         /** Call from the visible activity after permissions are granted. */
         fun start(context: Context) {

@@ -69,6 +69,7 @@ class CodedLink(
         val nonce = ByteArray(16).also { random.nextBytes(it) }
         var connected = !central
         var ready = false
+        var indications = false
         var up = false
         var coded = false
         var handshakeSent = false
@@ -227,7 +228,11 @@ class CodedLink(
             BluetoothGattCharacteristic.PROPERTY_WRITE or BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE,
             BluetoothGattCharacteristic.PERMISSION_WRITE,
         )
-        val tx = BluetoothGattCharacteristic(TX, BluetoothGattCharacteristic.PROPERTY_NOTIFY, BluetoothGattCharacteristic.PERMISSION_READ)
+        val tx = BluetoothGattCharacteristic(
+            TX,
+            BluetoothGattCharacteristic.PROPERTY_NOTIFY or BluetoothGattCharacteristic.PROPERTY_INDICATE,
+            BluetoothGattCharacteristic.PERMISSION_READ,
+        )
         tx.addDescriptor(
             BluetoothGattDescriptor(CCCD, BluetoothGattDescriptor.PERMISSION_READ or BluetoothGattDescriptor.PERMISSION_WRITE),
         )
@@ -307,7 +312,10 @@ class CodedLink(
                 if (generation != serverGeneration) return@post
                 if (responseNeeded) respond(device, requestId)
                 val conn = conns[device.address]?.takeIf { !it.central } ?: return@post
-                if (descriptor.uuid == CCCD && value?.contentEquals(BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE) == true) {
+                if (descriptor.uuid != CCCD || preparedWrite || offset != 0) return@post
+                val indication = value?.contentEquals(BluetoothGattDescriptor.ENABLE_INDICATION_VALUE) == true
+                if (indication || value?.contentEquals(BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE) == true) {
+                    conn.indications = indication
                     conn.ready = true
                     requestCodedPhy(conn)
                     advanceHandshake(conn)
@@ -396,17 +404,23 @@ class CodedLink(
             val rx = service?.getCharacteristic(RX)
             val tx = service?.getCharacteristic(TX)
             val cccd = tx?.getDescriptor(CCCD)
-            if (status != BluetoothGatt.GATT_SUCCESS || rx == null || cccd == null) {
+            if (status != BluetoothGatt.GATT_SUCCESS || rx == null || tx == null || cccd == null) {
                 teardown(conn, "peer has no Offline Connect long-range service", notify = true)
                 return
             }
             conn.rx = rx
-            gatt.setCharacteristicNotification(tx, true)
+            if (!gatt.setCharacteristicNotification(tx, true)) {
+                teardown(conn, "could not register for incoming GATT chunks", notify = true)
+                return
+            }
+            conn.indications = tx.properties and BluetoothGattCharacteristic.PROPERTY_INDICATE != 0
+            val subscription = if (conn.indications) BluetoothGattDescriptor.ENABLE_INDICATION_VALUE
+                else BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
             val ok = if (Build.VERSION.SDK_INT >= 33) {
-                gatt.writeDescriptor(cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE) == BluetoothStatusCodes.SUCCESS
+                gatt.writeDescriptor(cccd, subscription) == BluetoothStatusCodes.SUCCESS
             } else {
                 @Suppress("DEPRECATION")
-                cccd.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                cccd.value = subscription
                 @Suppress("DEPRECATION")
                 gatt.writeDescriptor(cccd)
             }
@@ -581,35 +595,26 @@ class CodedLink(
         val gatt = conn.gatt ?: return SEND_NO_LINK
         val rx = conn.rx ?: return SEND_NO_LINK
         return if (Build.VERSION.SDK_INT >= 33) {
-            statusOf(gatt.writeCharacteristic(rx, chunk, writeType()))
+            statusOf(gatt.writeCharacteristic(rx, chunk, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT))
         } else {
             @Suppress("DEPRECATION")
             rx.value = chunk
-            rx.writeType = writeType()
+            rx.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
             @Suppress("DEPRECATION")
             if (gatt.writeCharacteristic(rx)) SEND_OK else SEND_BUSY
         }
     }
 
-    /**
-     * Without-response writes don't wait a connection event for each ATT response, so several
-     * packets fit in one event. Link-layer delivery is still acknowledged, and our protocol ACKs
-     * every message. Android 10+ paces them through onCharacteristicWrite; older versions could
-     * overflow, so they keep acknowledged writes.
-     */
-    private fun writeType() =
-        if (Build.VERSION.SDK_INT >= 29) BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE else BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-
     private fun notifyChunk(conn: Conn, chunk: ByteArray): Int {
         val s = server ?: return SEND_NO_LINK
         val tx = serverTx ?: return SEND_NO_LINK
         return if (Build.VERSION.SDK_INT >= 33) {
-            statusOf(s.notifyCharacteristicChanged(conn.device, tx, false, chunk))
+            statusOf(s.notifyCharacteristicChanged(conn.device, tx, conn.indications, chunk))
         } else {
             @Suppress("DEPRECATION")
             tx.value = chunk
             @Suppress("DEPRECATION")
-            if (s.notifyCharacteristicChanged(conn.device, tx, false)) SEND_OK else SEND_BUSY
+            if (s.notifyCharacteristicChanged(conn.device, tx, conn.indications)) SEND_OK else SEND_BUSY
         }
     }
 
@@ -699,8 +704,8 @@ class CodedLink(
         events.log(
             EventCategory.CONN,
             "long-range: link with $hint up as ${if (conn.central) "central" else "peripheral"}; MTU ${conn.mtu}, " +
-                "chunks up to ${minOf(conn.mtu - 3, Chunks.MAX_ATTR_LEN)} B" +
-                if (conn.central) ", ${if (Build.VERSION.SDK_INT >= 29) "unacknowledged" else "acknowledged"} writes" else "",
+                "chunks up to ${minOf(conn.mtu - 3, Chunks.MAX_ATTR_LEN)} B, " +
+                if (conn.indications) "confirmed indications" else "notifications",
             peerId = hint,
         )
         listener?.onCodedLinkUp(conn.key, hint, !conn.central, token)

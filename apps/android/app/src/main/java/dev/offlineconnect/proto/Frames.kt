@@ -49,8 +49,9 @@ enum class Kind {
     INTERNET_INVITE,
     INTERNET_PACKET;
 
+    internal val isInternet get() = this == INTERNET_INVITE || this == INTERNET_PACKET
     val sealed get() = this == DIRECT || this == SMS_REQUEST || this == SMS_AUTO_REQUEST || this == SMS_RESULT ||
-        this == INTERNET_INVITE || this == INTERNET_PACKET
+        isInternet
     val ttlMs get() = when (this) {
         SMS_REQUEST, SMS_AUTO_REQUEST -> SMS_REQUEST_TTL_MS
         SMS_AVAILABILITY -> SMS_AVAILABILITY_TTL_MS

@@ -39,6 +39,7 @@ import java.security.KeyPair
 import java.time.Instant
 import java.util.Base64
 import java.util.UUID
+import java.util.concurrent.Semaphore
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 
@@ -118,6 +119,7 @@ class MeshEngine(
         /** Last time any bytes arrived from the peer, pings included: proof the link is alive. */
         var lastHeard = connectedAt
         var lastPing = 0L
+        var lastAckProgress = connectedAt
         val pendingProbes = LinkedHashMap<String, PendingProbe>()
         var probesConfirmed = 0
         var probesUnconfirmed = 0
@@ -135,6 +137,9 @@ class MeshEngine(
     private val links = HashMap<String, Link>() // link key -> link
     private val backoff = HashMap<String, Backoff>() // hinted device ID -> connect backoff
     private val sightings = HashMap<String, PeerSighting>()
+    private val internetRoutes = LiveInternetRoutes()
+    private val internetSubmissions = Semaphore(16)
+    internal var onInternetFrame: ((Frame.Data) -> Unit)? = null
     private var running = false
     private var probing = false
 
@@ -175,6 +180,19 @@ class MeshEngine(
 
     /** A new local message was committed; offer it to peers that are already linked. */
     fun onMessageQueued() = h.post { if (running) offerToAll(except = null) }
+
+    /** Bound live traffic before it reaches the engine's handler queue. */
+    internal fun sendInternet(frame: Frame.Data) {
+        if (!internetSubmissions.tryAcquire()) return
+        if (!h.post {
+            try {
+                val now = System.currentTimeMillis()
+                if (running && internetRoutes.markSeen(frame, now)) routeInternet(frame, null, now)
+            } finally {
+                internetSubmissions.release()
+            }
+        }) internetSubmissions.release()
+    }
 
     /** Publish a new name for this device without interrupting its current connections. */
     fun updateIdentity(updated: Identity) = h.post {
@@ -452,6 +470,15 @@ class MeshEngine(
     private fun onData(link: Link, f: Frame.Data) {
         val peer = link.peerId ?: return
         val now = System.currentTimeMillis()
+        if (f.kind.isInternet) {
+            if (f.senderId == selfId || !f.verify() || !internetRoutes.markSeen(f, now)) return
+            link.lastHeard = SystemClock.elapsedRealtime()
+            if (f.kind == Kind.INTERNET_PACKET) link.lastActivity = link.lastHeard
+            internetRoutes.learn(f, link.endpointId, now)
+            if (f.recipientId == selfId) onInternetFrame?.invoke(f)
+            else routeInternet(f, link.endpointId, now)
+            return
+        }
         val existing = store.get(f.messageId)
         val rejection = when {
             f.expiresAt <= now -> "expired"
@@ -484,6 +511,7 @@ class MeshEngine(
                 return
             }
             Kind.BROADCAST, Kind.ANNOUNCE, Kind.SMS_AVAILABILITY -> f.body
+            Kind.INTERNET_INVITE, Kind.INTERNET_PACKET -> return // handled on the live path above
         }
 
         val result = try {
@@ -533,6 +561,17 @@ class MeshEngine(
         }
     }
 
+    private fun routeInternet(frame: Frame.Data, incoming: String?, now: Long) {
+        val peers = links.values.mapNotNull { link -> link.peerId?.let { it to link.endpointId } }.toMap()
+        val hops = internetRoutes.nextHops(frame, peers, incoming, now)
+        if (hops.isEmpty()) return
+        val bytes = FrameCodec.encode(frame)
+        for (endpoint in hops) {
+            if (frame.kind == Kind.INTERNET_PACKET) links[endpoint]?.lastActivity = SystemClock.elapsedRealtime()
+            coded.sendPacket(endpoint, bytes)
+        }
+    }
+
     private fun sendAck(link: Link, messageId: String) {
         sendControl(link, Control.Ack(messageId))
         log(ACK, "queued ACK to ${link.peerId} [via $medium]", peerId = link.peerId, messageId = messageId)
@@ -547,6 +586,7 @@ class MeshEngine(
             return
         }
         val msg = store.get(messageId)
+        link.lastAckProgress = link.lastHeard
         if (msg == null) {
             link.sent.remove(messageId)
             offer(link)
@@ -575,6 +615,7 @@ class MeshEngine(
     private fun onBusy(link: Link, messageId: String) {
         val out = link.sent[messageId] ?: return
         if (out.directToPeer) return
+        link.lastAckProgress = link.lastHeard
         link.sent.remove(messageId)
         link.lastActivity = link.lastHeard
         link.carryRetryAt = link.lastHeard + CARRY_RETRY_MS
@@ -664,6 +705,7 @@ class MeshEngine(
                             val carryResumed = link.carryRetryAt != 0L && now >= link.carryRetryAt
                             if (carryResumed) link.carryRetryAt = 0
                             val retryReady = retryOutstanding(link, now, wall)
+                            if (links[link.endpointId] !== link) continue
                             // Pick up durable messages even if the UI's immediate wake-up is missed.
                             if (carryResumed || retryReady || now - link.lastOfferAt >= QUEUE_SWEEP_MS) offer(link)
                             tickProbe(link, now)
@@ -739,6 +781,11 @@ class MeshEngine(
             val retryAt = out.nextRetryAt ?: continue
             if (now < retryAt) continue
             if (out.occupyingSlot) {
+                if (receiptPathStalled(out.attempts, out.firstSentAt, link.lastAckProgress)) {
+                    recordConnectFailure(link.peerId ?: link.hintId)
+                    disconnect(link, "no delivery receipts after ${out.attempts} completed sends; refreshing GATT link")
+                    return false
+                }
                 out.occupyingSlot = false
                 out.nextRetryAt = now + backoffDelay(out.attempts, ACK_RETRY_BASE_MS, ACK_RETRY_MAX_MS)
                 needsOffer = true
@@ -804,3 +851,7 @@ class MeshEngine(
         }
     }
 }
+
+/** Inbound traffic can keep a link alive while the outbound receipt path has stalled. */
+internal fun receiptPathStalled(completedAttempts: Int, firstSentAt: Long, lastAckProgress: Long): Boolean =
+    completedAttempts >= 3 && lastAckProgress <= firstSentAt

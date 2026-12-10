@@ -4,8 +4,9 @@ An **open** offline mesh for people who happen to be near each other, for exampl
 an outage. There is no account, no group and no enrollment. Anyone who runs the app is a peer.
 Phones find and link to each other over **Bluetooth LE Coded PHY** (Bluetooth 5 "long range",
 S8 coding), using our own transport. They carry messages hop by hop (store-and-forward), so a
-message reaches people who are never in range of the sender. Wi-Fi is never used; airplane mode
-with Bluetooth on is enough.
+message reaches people who are never in range of the sender. The mesh uses Bluetooth only.
+Airplane mode with Bluetooth on is enough for messaging and for the client and intermediate
+phones in an internet relay.
 
 > The original [demo spec](../../demo-implementation.md) describes the closed-group prototype.
 > The current app uses open enrollment, BLE Coded PHY, and protocol version 3.
@@ -13,13 +14,19 @@ with Bluetooth on is enough.
 ## Build
 
 ```sh
+rustup target add aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android
 ./gradlew assembleDebug testDebugUnitTest   # APK: app/build/outputs/apk/debug/app-debug.apk
+cargo test --locked --manifest-path native/gateway/Cargo.toml --target-dir build/gateway-host
 ```
 
 - AGP 9.5 with built-in Kotlin, Kotlin 2.4 and Jetpack Compose. No Google Play services are needed.
 - `compileSdk 37`, `targetSdk 36`, `minSdk 26`. Crypto uses only the platform JCA, with no extra
   libraries.
-- Unit tests cover signatures, encryption, HELLO authentication and the frame codec.
+- To assemble the APK, install stable Rust with Cargo on PATH and Android NDK
+  `27.3.13750724` in the same Android SDK that Gradle uses. Gradle builds the gateway for
+  arm64, ARMv7, x86, and x86-64.
+- JVM tests cover signatures, encryption, link authentication, and live packet routing. Rust
+  tests exercise the gateway's TCP and UDP forwarding against local sockets.
 
 Install the same APK on each phone. Version 3 peers require version 3 on both ends of a link.
 An APK upgrade preserves existing identities and saved messages. On first launch the app asks
@@ -68,6 +75,8 @@ not report the actual S2/S8 coding on air. The **1M** signal is the comparison b
   and battery settings. Expand **Diagnostics** for link status, signal testing, and **Export log**.
   Open **Transmission diagnostics** for continuous pings, timing, and range markers. Debug builds
   show **Suppress next ACK** for testing interrupted handoffs.
+- **Mesh internet.** Share a validated internet connection with one selected mesh peer, or
+  accept a gateway's invitation and start the Android VPN.
 
 ## Code map
 
@@ -83,6 +92,7 @@ not report the actual S2/S8 coding on air. The **1M** signal is the comparison b
 | Known people (replaces the roster) | [`data/People.kt`](app/src/main/java/dev/offlineconnect/data/People.kt) |
 | Beacons (discovery and RSSI) and signal diagnostics | [`mesh/Proximity.kt`](app/src/main/java/dev/offlineconnect/mesh/Proximity.kt), [`ui/SettingsScreen.kt`](app/src/main/java/dev/offlineconnect/ui/SettingsScreen.kt) |
 | Diagnostics log | [`data/EventLog.kt`](app/src/main/java/dev/offlineconnect/data/EventLog.kt) |
+| Mesh internet | [`internet/`](app/src/main/java/dev/offlineconnect/internet), [`native/gateway/`](native/gateway) |
 
 ## Identity and trust
 
@@ -105,6 +115,8 @@ not report the actual S2/S8 coding on air. The **1M** signal is the comparison b
 | `BROADCAST` | `*` | text | everyone it reaches |
 | `DIRECT` | device ID | ECIES ciphertext: an ephemeral ECDH key, HKDF-SHA-256 and AES-256-GCM, with the message header as associated data | only the recipient |
 | `ANNOUNCE` | `*` | display name | everyone. It lets people message you after it spreads. Sent at start and every 6 h |
+| `INTERNET_INVITE` | selected client | sealed live gateway session | only the client |
+| `INTERNET_PACKET` | client or gateway | sealed session ID and IPv4 packet | only the endpoint |
 
 ```json
 {"v":3,"type":"HELLO","deviceId":"e5335a01b90460b5","publicKey":"<b64>","name":"Martin","ephemeralKey":"<b64>","signature":"<b64>"}
@@ -152,8 +164,9 @@ can't link at all.
   stalled connection attempts so another peer can take a turn. Retry backoff applies per peer.
 - **Link.** Both sides request Coded S8 and wait for Android to report Coded PHY in both
   directions. A later change away from Coded closes the link. The central writes to
-  RX `7f3c1e2c-…` without ATT responses on Android 10 and newer, and with responses on older Android
-  versions. The peripheral sends notifications on TX `7f3c1e2d-…`. Both are in
+  RX `7f3c1e2c-…` with ATT responses. The peripheral sends confirmed indications on
+  TX `7f3c1e2d-…` when subscribed in indication mode, and notifications for older peers.
+  Both are in
   service `7f3c1e2b-…`. Each chunk is 1 header byte (bit 7 = last, low bits: 1 = handshake,
   2 = frame) plus payload. A whole chunk is at most min(MTU − 3, 512) bytes, because Bluetooth caps
   an attribute value at 512 bytes. One GATT operation is in flight at a time, and a send the stack
@@ -173,7 +186,9 @@ can't link at all.
   heard, it drops the link that has been idle longest (more than 30 s with nothing in flight).
   That peer gets a 3-minute cooldown, so a phone in a crowd keeps meeting new people.
 - **Dead links:** a link with no traffic for 5 s gets a `PING`, which the peer answers with `PONG`.
-  A link silent for 15 s is dropped. If a peripheral disappears during a notification, the server
+  A link silent for 15 s is dropped. Three completed attempts of a message without any delivery
+  receipt or accepted busy response since its first attempt also refresh the link, even while
+  inbound traffic is arriving. If a peripheral disappears during a notification, the server
   releases its send slot for the next peer. Repeated notification stalls trigger a fresh GATT
   server registration while existing outbound links keep running. Discovery rearms the Coded
   beacon on link changes and refreshes scanning after a drop. Unacknowledged messages stay queued
@@ -229,6 +244,30 @@ The sender prefers the strongest fresh Coded PHY signal from a nearby relay. It 
 learned through the mesh when one is unavailable directly. After choosing, it encrypts the
 request for that relay so another phone cannot also send it. A relay retries explicit
 no-service failures during the request window.
+
+### Test mesh internet
+
+1. Install 0.7.0 or newer on the client A, intermediate phone B, and gateway C. Enable automatic
+   time and start the mesh on all three. Keep Wi-Fi or mobile data on at C and turn both off on
+   A and B. Keep Bluetooth enabled.
+2. Keep A and C outside direct BLE range, with B linked to both. On C, open
+   **Settings → Mesh internet → Share this phone’s internet** and choose A by its device ID.
+3. On A, tap **Connect through** C and approve the Android VPN prompt. Load a small HTTPS page
+   from a browser. Try a fresh URL or private tab to rule out cache hits. Send a chat message
+   in each direction during the transfer and verify that both receive a handoff receipt.
+4. On C, tap **Stop sharing**. Upstream sockets close, and A's VPN disconnects when the last
+   invitation expires within 30 seconds. Repeat with B leaving range while a page is loading.
+5. To retest the queued-reply issue separately, send short and 1 KiB private messages in both
+   directions across a direct link after reconnecting. Export a log on **each** phone if a
+   message remains queued. Match the message ID against the recipient's STORE entry and
+   the sender's ACK entry.
+
+The client uses an IPv4 VPN. The gateway supports public IPv4 TCP and UDP through its validated
+Wi-Fi or mobile connection. It uses the owner's data plan and public IP address. IPv6, ping, and
+private-network access are outside the tunnel's scope. Both mesh legs must be up at the same time.
+The relay keeps live packets in bounded memory queues and gives chat and control frames priority.
+The two endpoints encrypt the packet contents on the mesh. The gateway opens the upstream sockets,
+and HTTPS still provides encryption between the browser and the website.
 
 ## Measuring range
 
