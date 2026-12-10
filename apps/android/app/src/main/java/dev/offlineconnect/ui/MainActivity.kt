@@ -81,6 +81,8 @@ private enum class Screen(val title: String, val glyph: Glyph) {
     Transmission("Transmission", Glyph.Signal), Chat("Chat", Glyph.Chat), Settings("Settings", Glyph.Settings),
 }
 
+private enum class PermissionAction { GrantOnly, StartNetworking, StartDiagnosticPings }
+
 @Composable
 private fun OfflineConnect() {
     val context = LocalContext.current
@@ -90,7 +92,7 @@ private fun OfflineConnect() {
     val status by statusFlow.collectAsStateWithLifecycle(MeshStatus())
     val people = dbState(emptyList(), me?.deviceId) { me?.let { Graph.people.all(it.deviceId) }.orEmpty() }
     var missing by remember { mutableStateOf(Permissions.missing(context)) }
-    var startAfterPermission by rememberSaveable { mutableStateOf(false) }
+    var permissionAction by rememberSaveable { mutableStateOf(PermissionAction.GrantOnly) }
     var screen by rememberSaveable { mutableStateOf(Screen.Transmission) }
     var thread by rememberSaveable { mutableStateOf<String?>(null) }
     var choosing by rememberSaveable { mutableStateOf(false) }
@@ -102,21 +104,28 @@ private fun OfflineConnect() {
         onPauseOrDispose { }
     }
 
-    val permissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
-        missing = Permissions.missing(context)
-        if (startAfterPermission) {
-            if (Permissions.missing(context, Permissions.required()).isEmpty()) MeshService.start(context)
-            else Toast.makeText(context, "Allow nearby devices and location to start networking.", Toast.LENGTH_LONG).show()
+    fun applyPermissionAction(action: PermissionAction) {
+        if (action == PermissionAction.GrantOnly) return
+        if (Permissions.missing(context, Permissions.required()).isNotEmpty()) {
+            Toast.makeText(context, "Allow nearby devices and location to start networking.", Toast.LENGTH_LONG).show()
+            return
         }
-        startAfterPermission = false
+        if (action == PermissionAction.StartDiagnosticPings) Graph.settings.setSendProbes(true)
+        if (engine == null) MeshService.start(context)
     }
 
-    fun requestPermissions(start: Boolean) {
+    val permissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        missing = Permissions.missing(context)
+        applyPermissionAction(permissionAction)
+        permissionAction = PermissionAction.GrantOnly
+    }
+
+    fun requestPermissions(action: PermissionAction = PermissionAction.GrantOnly) {
         val needed = Permissions.missing(context)
         if (needed.isEmpty()) {
-            if (start) MeshService.start(context)
+            applyPermissionAction(action)
         } else {
-            startAfterPermission = start
+            permissionAction = action
             permissionLauncher.launch(needed.toTypedArray())
         }
     }
@@ -186,20 +195,28 @@ private fun OfflineConnect() {
                     ChatList(
                         me = current, people = people, status = status,
                         onProfile = { editingProfile = true },
-                        onStart = { requestPermissions(start = true) },
+                        onStart = { requestPermissions(PermissionAction.StartNetworking) },
                         onThread = { thread = it },
                     )
                 }
                 Screen.Transmission -> TransmissionScreen(
                     me = current, people = people, status = status, active = engine != null, missing = missing,
                     onProfile = { editingProfile = true },
-                    onNetworking = { enabled -> if (enabled) requestPermissions(start = true) else MeshService.stop(context) },
+                    onNetworking = { enabled ->
+                        if (enabled) requestPermissions(PermissionAction.StartNetworking) else MeshService.stop(context)
+                    },
+                    onDiagnosticPings = { enabled ->
+                        if (enabled && engine == null) requestPermissions(PermissionAction.StartDiagnosticPings)
+                        else Graph.settings.setSendProbes(enabled)
+                    },
                 )
                 Screen.Settings -> SettingsScreen(
                     me = current, people = people, status = status, active = engine != null, missing = missing,
                     onProfile = { editingProfile = true },
-                    onNetworking = { enabled -> if (enabled) requestPermissions(start = true) else MeshService.stop(context) },
-                    onPermissions = { requestPermissions(start = false) },
+                    onNetworking = { enabled ->
+                        if (enabled) requestPermissions(PermissionAction.StartNetworking) else MeshService.stop(context)
+                    },
+                    onPermissions = { requestPermissions() },
                     onReset = {
                         MeshService.stop(context)
                         Graph.identity.reset()

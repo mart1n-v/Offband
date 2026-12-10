@@ -4,9 +4,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -15,14 +13,11 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.offlineconnect.Graph
@@ -42,6 +37,7 @@ internal fun TransmissionScreen(
     missing: List<String>,
     onProfile: () -> Unit,
     onNetworking: (Boolean) -> Unit,
+    onDiagnosticPings: (Boolean) -> Unit,
 ) {
     val sending by Graph.settings.sendProbes.collectAsStateWithLifecycle()
     val links = status.links.filter { it.peerId != null }
@@ -60,7 +56,7 @@ internal fun TransmissionScreen(
                 Text(
                     when {
                         me == null -> "Set a display name to start testing."
-                        !active -> "Install this build on both phones and start networking."
+                        !active -> "Install this test build on both phones."
                         !status.running -> "Starting networking…"
                         !status.codedAvailable -> "BLE Coded PHY unavailable. Check Bluetooth and device support."
                         links.isEmpty() -> "Looking for test phones"
@@ -73,31 +69,21 @@ internal fun TransmissionScreen(
                     if (me == null) {
                         Button(onClick = onProfile) { Text("Set name") }
                     } else {
-                        if (active) {
-                            OutlinedButton(onClick = { onNetworking(false) }) { Text("Stop networking") }
+                        if (sending) {
+                            OutlinedButton(onClick = { onDiagnosticPings(false) }) { Text("Stop diagnostic pings") }
                         } else {
-                            Button(onClick = { onNetworking(true) }) { Text("Start networking") }
+                            Button(onClick = { onDiagnosticPings(true) }) { Text("Start diagnostic pings") }
                         }
                         DiagnosticsExportButton(me, status, missing)
                     }
                 }
                 if (me != null) {
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        Column(Modifier.weight(1f)) {
-                            Text("Send test messages", style = typography.titleSmall)
-                            Text(
-                                "One probe per linked phone about every 2 seconds when idle.",
-                                style = typography.bodySmall, color = colors.onSurfaceVariant,
-                            )
-                        }
-                        Switch(
-                            checked = sending, onCheckedChange = Graph.settings::setSendProbes,
-                            modifier = Modifier.semantics { contentDescription = "Send test messages" },
-                        )
+                    Text(
+                        "Sends one ping per second to each linked phone. Results are saved automatically.",
+                        style = typography.bodySmall, color = colors.onSurfaceVariant,
+                    )
+                    TextButton(onClick = { onNetworking(!active) }) {
+                        Text(if (active) "Stop networking" else "Start networking only")
                     }
                 }
             }

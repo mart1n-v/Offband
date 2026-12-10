@@ -54,7 +54,7 @@ class Settings(private val prefs: SharedPreferences) {
         }
 
     private val suppressState = MutableStateFlow(prefs.getBoolean(KEY_SUPPRESS_ACK, false))
-    private val probeState = MutableStateFlow(prefs.getBoolean(KEY_SEND_PROBES, true))
+    private val probeState = MutableStateFlow(prefs.getBoolean(KEY_SEND_PROBES, false))
     val sendProbes: StateFlow<Boolean> = probeState
 
     fun setSendProbes(enabled: Boolean) {

@@ -117,8 +117,7 @@ class MeshEngine(
         /** Last time any bytes arrived from the peer, pings included: proof the link is alive. */
         var lastHeard = connectedAt
         var lastPing = 0L
-        var nextProbeAt = 0L
-        var pendingProbe: PendingProbe? = null
+        val pendingProbes = LinkedHashMap<String, PendingProbe>()
         var probesConfirmed = 0
         var probesUnconfirmed = 0
         val label get() = peerId ?: "$hintId?"
@@ -136,6 +135,7 @@ class MeshEngine(
     private val backoff = HashMap<String, Backoff>() // hinted device ID -> connect backoff
     private val sightings = HashMap<String, Pair<Long, Long>>() // hint -> (first, last) beacon sighting
     private var running = false
+    private var probing = false
 
     private val _status = MutableStateFlow(MeshStatus())
     val status: StateFlow<MeshStatus> = _status
@@ -160,6 +160,7 @@ class MeshEngine(
         h.post {
             if (!running) return@post
             running = false
+            updateProbeRun(false)
             h.removeCallbacksAndMessages(null)
             links.values.forEach {
                 logLinkEnd(it, "networking stopped")
@@ -287,7 +288,8 @@ class MeshEngine(
     }
 
     private fun logLinkEnd(link: Link, reason: String) {
-        failProbe(link, "link ended: $reason")
+        for (probe in link.pendingProbes.values) logUnconfirmed(link, probe, "link ended: $reason")
+        link.pendingProbes.clear()
         val secs = (SystemClock.elapsedRealtime() - link.since) / 1000
         val summary = if (link.peerId == null) "" else {
             " [probes: ${link.probesConfirmed} confirmed, ${link.probesUnconfirmed} unconfirmed]"
@@ -411,38 +413,45 @@ class MeshEngine(
     }
 
     private fun tickProbe(link: Link, now: Long) {
-        link.pendingProbe?.let {
-            if (now - it.sentElapsedMs < PROBE_TIMEOUT_MS) return
-            failProbe(link, "no receipt within ${PROBE_TIMEOUT_MS / 1000} s")
+        val expired = link.pendingProbes.values.takeWhile { now - it.sentElapsedMs >= PROBE_TIMEOUT_MS }
+        for (probe in expired) {
+            link.pendingProbes.remove(probe.id)
+            logUnconfirmed(link, probe, "no receipt within ${PROBE_TIMEOUT_MS / 1000} s")
         }
-        if (!settings.sendProbes.value || now < link.nextProbeAt || coded.queued(link.endpointId) != 0) return
+        if (!probing) return
+        if (coded.queued(link.endpointId) >= MAX_QUEUED_FRAMES_FOR_PROBE) {
+            log(PROBE, "Skipped · BLE send queue is busy · $medium", link.peerId)
+            return
+        }
         val id = UUID.randomUUID().toString()
         val sent = PendingProbe(id, System.currentTimeMillis(), SystemClock.elapsedRealtime())
-        link.pendingProbe = sent
-        link.nextProbeAt = now + PROBE_INTERVAL_MS
+        link.pendingProbes[id] = sent
         sendControl(link, Control.Probe(id, sent.sentAtMs))
         log(PROBE, "Sent · sent ${Instant.ofEpochMilli(sent.sentAtMs)} · $medium", link.peerId, id)
     }
 
     private fun confirmProbe(link: Link, receipt: Control.ProbeReceipt, receivedElapsedMs: Long) {
-        val sent = link.pendingProbe?.takeIf { it.id == receipt.messageId } ?: return
+        val sent = link.pendingProbes.remove(receipt.messageId) ?: return
         val rtt = receivedElapsedMs - sent.sentElapsedMs
         if (rtt >= PROBE_TIMEOUT_MS) {
-            failProbe(link, "receipt arrived after $rtt ms")
+            logUnconfirmed(link, sent, "receipt arrived after $rtt ms")
             return
         }
-        link.pendingProbe = null
         link.probesConfirmed++
         val delta = receipt.timestampMs - sent.sentAtMs
         val oneWay = if (delta in 0..rtt) "one-way estimate $delta ms" else "clock mismatch (wall delta $delta ms)"
         log(PROBE, "Confirmed · ${probeTimes(sent.sentAtMs, receipt.timestampMs)} · $oneWay · RTT $rtt ms · $medium", link.peerId, sent.id)
     }
 
-    private fun failProbe(link: Link, reason: String) {
-        val sent = link.pendingProbe ?: return
-        link.pendingProbe = null
+    private fun logUnconfirmed(link: Link, sent: PendingProbe, reason: String) {
         link.probesUnconfirmed++
         log(PROBE, "Unconfirmed · sent ${Instant.ofEpochMilli(sent.sentAtMs)} · $reason · $medium", link.peerId, sent.id)
+    }
+
+    private fun updateProbeRun(enabled: Boolean) {
+        if (probing == enabled) return
+        probing = enabled
+        log(PROBE, if (enabled) "Diagnostic pings started · one per second per peer" else "Diagnostic pings stopped")
     }
 
     private fun probeTimes(sentAtMs: Long, receivedAtMs: Long): String =
@@ -646,6 +655,7 @@ class MeshEngine(
             if (!running) return
             val now = SystemClock.elapsedRealtime()
             val wall = System.currentTimeMillis()
+            updateProbeRun(settings.sendProbes.value)
             for (link in links.values.toList()) {
                 when (link.state) {
                     LinkState.CONNECTED -> if (now - link.connectedAt > HELLO_TIMEOUT_MS) {
@@ -746,7 +756,7 @@ class MeshEngine(
                 PeerLinkInfo(
                     it.endpointId, it.hintId, it.peerId, it.state.name, it.since,
                     it.sent.values.count { out -> out.occupyingSlot }, medium,
-                    ProbeCounts(it.probesConfirmed, it.probesUnconfirmed, if (it.pendingProbe == null) 0 else 1),
+                    ProbeCounts(it.probesConfirmed, it.probesUnconfirmed, it.pendingProbes.size),
                 )
             }.sortedBy { it.hintId },
         )
@@ -757,8 +767,8 @@ class MeshEngine(
 
     companion object {
         private const val TICK_MS = 1_000L
-        private const val PROBE_INTERVAL_MS = 2_000L
         private const val PROBE_TIMEOUT_MS = 6_000L
+        private const val MAX_QUEUED_FRAMES_FOR_PROBE = 4
         private const val HELLO_TIMEOUT_MS = 15_000L
         private const val PING_AFTER_MS = 8_000L
         private const val LINK_DEAD_MS = 25_000L
